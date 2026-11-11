@@ -12,6 +12,7 @@ Version: 2.0
 
 import hashlib
 import json
+import time
 import uvicorn
 import httpx
 import logging
@@ -139,6 +140,49 @@ REPLICAS = [
     for i in range(config.get("replicas", {}).get("count", 1))
 ]
 
+# Round-robin cursor for distributing load across the embedder replicas.
+_embedder_rr = 0
+
+# Seconds a replica is skipped after a retryable failure before it re-enters the
+# rotation. A burst of requests should not keep hammering a GPU that just OOMed.
+FAILED_COOLDOWN_SECONDS = 30.0
+# Per-candidate read timeout (connect/pool are short). The embedder itself
+# accepts unbounded request timeouts, so a slow-but-alive replica is capped here.
+RETRY_TIMEOUT = 60
+
+# Timestamp until which a replica URL should be skipped (epoch seconds).
+# Keyed by replica URL so a continuously failing GPU drains onto the others.
+_embedder_failure_until: dict[str, float] = {}
+
+
+def _now() -> float:
+    """Time.monotonic() so cooldowns don't drift across clock adjustments."""
+    return time.monotonic()
+
+
+def _set_failure(url: str) -> None:
+    """Record that a replica just failed so it is skipped for FAILED_COOLDOWN_SECONDS."""
+    _embedder_failure_until[url] = _now() + FAILED_COOLDOWN_SECONDS
+
+
+async def _probe_healthy_replica() -> str | None:
+    """Return a ready embedder replica URL, starting from the RR cursor.
+
+    The next replica in round-robin order is probed first; only on failure do we
+    try the remaining replicas. This keeps the happy path to a single health
+    probe per request.
+    """
+    async with httpx.AsyncClient(timeout=1.0) as local_client:
+        for offset in range(len(REPLICAS)):
+            url = REPLICAS[(_embedder_rr + offset) % len(REPLICAS)]
+            try:
+                res = await local_client.get(f"{url}/health")
+            except Exception:
+                continue
+            if res.status_code == 200 and res.json().get("ready"):
+                return url
+    return None
+
 @app.get("/v1/models")
 async def list_models():
     import time
@@ -217,6 +261,89 @@ async def count_tokens(request: Request):
     estimated_tokens = max(1, (len(total_text) + 1) // 2)
     
     return JSONResponse({"input_tokens": estimated_tokens})
+
+
+@app.post("/v1/embeddings")
+async def embeddings(request: Request):
+    """
+    Proxy embeddings requests to the embedder backend (llm_manager).
+
+    Only active when the current config uses the ``embedder`` backend. The
+    requests are round-robin distributed across the configured embedder
+    replicas (only routing to ready ones); the winning replica's response is
+    passed through unchanged. If the running config is not an embedder backend,
+    return 404 so the generation gateway is unaffected.
+    """
+    if config.get("inference_backend") != "embedder":
+        return JSONResponse(
+            {"error": {"type": "invalid_request_error",
+                       "message": "embedder backend is not active for this config"}},
+            status_code=404,
+        )
+
+    try:
+        user = require_api_key(request, api_key_manager)
+    except Exception as e:
+        if hasattr(e, 'status_code') and hasattr(e, 'detail'):
+            return JSONResponse(status_code=e.status_code, content=e.detail)
+        else:
+            return JSONResponse(status_code=401, content={"error": "authentication_required", "message": "API key required"})
+
+    body_bytes = await request.body()
+    if not body_bytes:
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+
+    global _embedder_rr
+    _embedder_rr = (_embedder_rr + 1) % len(REPLICAS)
+
+    headers = {"Content-Type": "application/json"}
+    if request.headers.get("Authorization"):
+        headers["Authorization"] = request.headers["Authorization"]
+
+    # Embeddings are idempotent, so a retryable failure on one replica can be
+    # safely retried on the next. Retry on 5xx (e.g. OOM), connection
+    # refused/reset and timeouts; never retry a 4xx so genuine validation
+    # errors are returned to the caller unchanged. A replica that just failed
+    # is cooled down so a burst doesn't keep hammering the struggling GPU.
+    retry_timeout = httpx.Timeout(connect=5, read=RETRY_TIMEOUT, write=60, pool=5)
+    last_response = None
+    for offset in range(len(REPLICAS)):
+        target_url = f"{REPLICAS[(_embedder_rr + offset) % len(REPLICAS)]}/v1/embeddings"
+        cooldown = _embedder_failure_until.get(target_url, 0.0)
+        if _now() < cooldown:
+            continue
+        try:
+            resp = await client.post(target_url, content=body_bytes, headers=headers,
+                                     timeout=retry_timeout)
+        except httpx.TimeoutException as e:
+            logger.error(f"[{user}] Timeout reaching replica {target_url}: {e}")
+            _set_failure(target_url)
+            continue
+        except httpx.RequestError as e:
+            logger.error(f"[{user}] Connection error to replica {target_url}: {e}")
+            _set_failure(target_url)
+            continue
+        last_response = resp
+        if resp.status_code >= 500:
+            logger.error(f"[{user}] Replica {target_url} returned {resp.status_code}")
+            _set_failure(target_url)
+            continue
+        # Success or a 4xx: pass through unchanged.
+        return JSONResponse(content=resp.json() if resp.text else {}, status_code=resp.status_code)
+
+    if last_response is not None:
+        # All reachable replicas failed; surface the last error body intact.
+        return JSONResponse(
+            content=last_response.json() if last_response.text else {"error": "embedding failed"},
+            status_code=last_response.status_code,
+        )
+
+    logger.error(f"[{user}] No healthy embedder replica available")
+    return JSONResponse(
+        {"error": {"type": "server_error", "message": "no embedder replica available"}},
+        status_code=503,
+    )
+
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def proxy_router(request: Request, path: str):

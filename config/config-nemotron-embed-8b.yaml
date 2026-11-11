@@ -1,0 +1,58 @@
+# Nemotron-3-Embed-8B (text embedding model)
+# Ministral3 encoder, 8B params (~16 GB bf16), 4096-dim output, 32K context.
+#
+# Embedding model served via the dedicated `embedder` backend:
+#   LLM_CONFIG=config/config-nemotron-embed-8b.yaml uv run python scripts/setup/llm_manager.py start
+#
+# Exposes OpenAI-compatible /v1/embeddings on the gateway (port 8888).
+# Callers pass ONLY raw text via `input` and their role via `input_type`.
+# ALL embedding behavior (prefixes, pooling, normalization, output dimension,
+# batching, sequence limit, limits) is driven by the `embedding:` section below.
+# input_type is required; a missing or invalid value returns HTTP 400.
+
+inference_backend: "embedder"
+
+model:
+  id: "nvidia/Nemotron-3-Embed-8B-BF16"
+  served_model_name: "nemotron-3-embed-8b"
+  trust_remote_code: false
+  tokenizer_mode: "auto"
+
+replicas:
+  count: 4
+  gpu_groups: ["0", "1", "2", "3"]
+  core_ranges: ["0-27", "28-55", "56-83", "84-111"]
+
+hardware:
+  dtype: "bfloat16"
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.90
+  disable_custom_all_reduce: false
+
+inference:
+  max_model_len: 32768
+  max_num_seqs: 16
+  enable_prefix_caching: true
+  max_num_batched_tokens: 32768
+
+# Embedder behavior — fully configuration-driven. The runtime honors every
+# value here or fails validation; it never silently ignores or hardcodes these.
+embedding:
+  # Role-specific prefixes. `input_type` selects exactly one prefix.
+  query_prefix: "query: "
+  passage_prefix: "passage: "
+  # Require a valid `input_type` from the caller (rejects absent/invalid with 400).
+  require_input_type: true
+  # Pooling method for the transformer token representations.
+  pooling: "masked_mean"
+  # L2-normalize output vectors.
+  normalize: true
+  # Output dimension (truncated from the start). 1024 matches the Nemotron
+  # small model's space; 4096 is the full embedding.
+  dimensions: 4096
+  # Operational limits. Bounded to leave ~8-12 GiB per GPU headroom before
+  # bursts: batch_size * max_sequence_length caps the peak batch buffer that
+  # drives per-replica committed memory.
+  max_inputs: 256
+  batch_size: 8
+  max_sequence_length: 8192
