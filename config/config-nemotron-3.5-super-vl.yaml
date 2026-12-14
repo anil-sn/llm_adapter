@@ -1,0 +1,137 @@
+inference_backend: "vllm"
+# NVIDIA Nemotron 3.5 Super VL 120B-A12B-NVFP4 Configuration
+# Model: 120B total / 12B active MoE, multimodal (text + vision)
+# Quantization: NVFP4 (4-bit) ~75GB VRAM minimum
+# Hardware: 4× RTX 6000 Ada (48GB each, 192GB total)
+
+# ============================================================================
+# MODEL IDENTITY
+# ============================================================================
+model:
+  id: "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+  served_model_name: "nemotron-3.5-super-vl"
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+  precision_profile: "nvfp4"
+
+# ============================================================================
+# REPLICA CONFIGURATION
+# ============================================================================
+# Option 1: Single replica with TP=4 (all GPUs)
+replicas:
+  count: 1
+  base_port: 8000
+  gpu_groups: ["0,1,2,3"]
+  core_ranges: ["0-111"]
+
+# Option 2 (alternative): 2 replicas with TP=2 each
+# replicas:
+#   count: 2
+#   base_port: 8000
+#   gpu_groups: ["0,1", "2,3"]
+#   core_ranges: ["0-55", "56-111"]
+
+# ============================================================================
+# HARDWARE OVERRIDES
+# ============================================================================
+hardware:
+  dtype: "auto"                      # NVFP4 uses mixed precision
+  gpu_memory_utilization: 0.90       # Conservative for first run
+  tensor_parallel_size: 4            # Distribute across all 4 GPUs
+  pipeline_parallel_size: 1
+
+  # MoE-specific settings
+  max_num_seqs: 8                    # Conservative for 120B MoE
+  enable_chunked_prefill: true
+
+  # Vision model support
+  enforce_eager: false                # Allow CUDA graphs
+  max_num_batched_tokens: 16384      # Conservative start
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  # Context length (1M native, but start conservative)
+  max_model_len: 65536               # 64k context (increase to 131k/262k/1M if stable)
+
+  # KV cache optimization
+  kv_cache_dtype: "auto"             # Let vLLM choose best for NVFP4
+
+  # Prefill and caching
+  enable_chunked_prefill: true
+  enable_prefix_caching: true
+  max_num_batched_tokens: 16384
+  max_num_seqs: 8                    # Conservative for MoE
+
+  # MoE-specific
+  enforce_eager: false
+
+  # Multi-modal settings
+  limit_mm_per_prompt:
+    image: 16                         # Max images per prompt
+
+  # Speculative decoding (native MTP support)
+  use_v2_block_manager: true
+
+  # Tool calling for Claude Code and other tool-enabled clients
+  enable_auto_tool_choice: true
+  tool_call_parser: "qwen3_coder"
+
+  # Output settings
+  default_max_tokens: 2048
+  max_output_tokens: 16384
+
+# ============================================================================
+# VLLM ENVIRONMENT
+# ============================================================================
+vllm:
+  env:
+    # Memory optimization
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True,max_split_size_mb:512"
+
+    # PCIe topology (non-NVLink)
+    NCCL_P2P_DISABLE: "1"
+    NCCL_IB_DISABLE: "1"
+    NCCL_SHM_DISABLE: "0"
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+
+    # vLLM optimization
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+    VLLM_USE_V1: "0"                  # Use stable engine
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+
+    # Attention backend (FlashAttention-2 for efficiency)
+    VLLM_ATTENTION_BACKEND: "FLASH_ATTN"
+
+    # MoE optimization
+    VLLM_MOE_PADDING: "0"             # Disable MoE padding for efficiency
+
+    # Logging
+    VLLM_LOGGING_LEVEL: "INFO"
+
+# ============================================================================
+# PERFORMANCE TUNING NOTES
+# ============================================================================
+#
+# Initial Settings (Conservative):
+# - max_model_len: 65536 (64k context)
+# - max_num_seqs: 8
+# - TP: 4 (all GPUs)
+#
+# If Stable, Increase:
+# 1. Context: 65k → 131k → 262k → 1M
+# 2. Batch: 8 → 12 → 16 → 24
+# 3. Try TP=2 with 2 replicas for better throughput
+#
+# Monitor:
+# - GPU memory usage (target <90% per GPU)
+# - Latency (MoE adds overhead vs dense models)
+# - Throughput (12B active, should be faster than full 120B)
+#
+# NVFP4 Notes:
+# - Vision encoder/connector stay BF16
+# - W4A4 on Blackwell, W4A16 on Ada (you have Ada)
+# - ~2.4× throughput vs BF16
+#
+# ============================================================================

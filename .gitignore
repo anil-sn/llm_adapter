@@ -151,3 +151,6 @@ results/
 generated/
 gen/
 .claude/
+
+# Local backup of historical material
+backup/

@@ -1,0 +1,73 @@
+inference_backend: "vllm"
+# LLM Orchestrator - Base Labs bison-1 (Decision Model) Configuration
+# Model: baselabs/bison-1 (fine-tune of Gemma-4-31B-IT, full bf16 weights ~65GB)
+# Architecture: Gemma4ForConditionalGeneration (multimodal, text+image decisions)
+# Context: 131K decision sequences (262K native max_position_embeddings)
+# Hardware: 4× RTX 6000 Ada (48GB each, PCIe topology)
+# Inherits from: config.yaml, config-adapter.yaml
+
+# ============================================================================
+# MODEL IDENTITY
+# ============================================================================
+model:
+  id: "baselabs/bison-1"
+  served_model_name: "bison-1"
+  tokenizer_mode: "auto"
+  trust_remote_code: true          # Native Gemma 4 custom operators
+  precision_profile: "bf16"
+
+# Two independent tensor-parallel replicas, each spanning two GPUs.
+replicas:
+  count: 2
+  base_port: 8000
+  gpu_groups: ["0,1", "2,3"]
+  core_ranges: ["0-55", "56-111"]
+
+# ============================================================================
+# HARDWARE OVERRIDES
+# ============================================================================
+hardware:
+  dtype: "bfloat16"                # Checkpoint ships bf16 weights
+  gpu_memory_utilization: 0.90     # TP=2 needs headroom for KV cache
+  tensor_parallel_size: 2          # ↓ TP=2 for multi-replica (less PCIe overhead)
+  attention_backend: "TRITON_ATTN" # Sliding-window + block-bidirectional full-attention layers
+  disable_custom_all_reduce: true  # CRITICAL: Prevents PCIe bus saturation
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  # Decision inputs typically 100-2000 tokens; 16k provides ample headroom
+  max_model_len: 16384              # ↓ from 32768 for more KV cache capacity
+
+  # KV cache optimization
+  kv_cache_dtype: "fp8"
+
+  enable_chunked_prefill: true
+  enable_prefix_caching: true      # Shared-prefix prefills are the core use case
+  max_num_batched_tokens: 40960    # Conservative for 16k context
+  max_num_seqs: 24                 # Testing headroom with 16k vs 32k
+  max_num_on_the_fly: 2
+
+  # Tool calling and reasoning (Gemma 4 native parsers)
+  enable_auto_tool_choice: true
+  tool_call_parser: "gemma4"
+  reasoning_parser: "gemma4"
+  enable_thinking: false
+
+  # Output settings (decision model: single-pass, short outputs)
+  default_max_tokens: 1024
+  max_output_tokens: 8192
+
+# ============================================================================
+# VLLM ENVIRONMENT
+# ============================================================================
+vllm:
+  env:
+    VLLM_ATTENTION_BACKEND: "TRITON_ATTN"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+    NCCL_P2P_DISABLE: "1"           # CRITICAL: Prevents driver deadlocks on PCIe systems
+    NCCL_IB_DISABLE: "1"
+    NCCL_SHM_DISABLE: "0"
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    VLLM_USE_V1: "0"

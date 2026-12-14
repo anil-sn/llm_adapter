@@ -1,0 +1,140 @@
+inference_backend: "llama_cpp"
+# LLM Orchestrator - GGUF Model Configuration
+# For models served via llama.cpp or llama-cpp-python
+# Compatible with: llama.cpp server, llama-cpp-python, LM Studio, Text-generation-webui
+
+# ============================================================================
+# MODEL IDENTITY
+# ============================================================================
+model:
+  # Path to GGUF model file (local or HuggingFace)
+  id: "TheBloke/Llama-2-13B-chat-GGUF"  # Example HuggingFace repo
+  # Or local path: "/path/to/model.gguf"
+
+  # GGUF file name within the repo (if using HuggingFace)
+  filename: "llama-2-13b-chat.Q4_K_M.gguf"
+
+  # Served model name (exposed to clients)
+  served_model_name: "llama-2-13b-chat"
+
+  # Chat template (optional, can be auto-detected)
+  chat_template: null  # Auto-detect from model metadata
+
+# ============================================================================
+# GGUF-SPECIFIC SETTINGS
+# ============================================================================
+gguf_adapter:
+  # Context size (max tokens in context window)
+  n_ctx: 4096  # Adjust based on your model and hardware
+
+  # GPU acceleration
+  n_gpu_layers: -1  # -1 = load all layers to GPU, 0 = CPU only
+
+  # CPU threads (null = auto-detect)
+  n_threads: null
+
+  # RoPE scaling for extended context (optional)
+  rope_freq_base: null  # Default: 10000.0
+  rope_freq_scale: null  # For context extension (e.g., 2.0 for 2x context)
+
+  # Token generation limits
+  default_max_tokens: 2048  # Default output length
+  max_output_tokens: 4096   # Maximum output length
+
+# ============================================================================
+# HARDWARE CONFIGURATION
+# ============================================================================
+hardware:
+  # llama.cpp automatically handles GPU memory
+  # These settings are informational for the gateway
+  gpu_memory_utilization: 0.85
+
+  # Backend type (llama.cpp doesn't use tensor parallelism)
+  tensor_parallel_size: 1
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  # Context window
+  max_model_len: 4096  # Should match n_ctx
+
+  # Default generation parameters
+  default_max_tokens: 2048
+  max_output_tokens: 4096
+
+  # Batch settings (llama.cpp specific)
+  max_num_batched_tokens: 512
+  max_num_seqs: 1  # llama.cpp typically handles 1 request at a time
+
+# ============================================================================
+# MODEL ROUTING
+# ============================================================================
+model_rules:
+  - pattern: "gguf|llama|mistral|mixtral|vicuna|orca|wizard"
+    adapter: "gguf"
+
+# ============================================================================
+# BACKEND SERVER CONFIGURATION
+# ============================================================================
+# Example llama-cpp-python server startup:
+#
+# python -m llama_cpp.server \
+#   --model /path/to/model.gguf \
+#   --n_ctx 4096 \
+#   --n_gpu_layers -1 \
+#   --host 0.0.0.0 \
+#   --port 8000
+#
+# Or using llama.cpp directly:
+#
+# ./server \
+#   -m /path/to/model.gguf \
+#   -c 4096 \
+#   -ngl -1 \
+#   --host 0.0.0.0 \
+#   --port 8000
+#
+# ============================================================================
+
+# ============================================================================
+# QUANTIZATION RECOMMENDATIONS
+# ============================================================================
+# GGUF Quantization Types (by quality/size tradeoff):
+#
+# Q2_K: Smallest, lowest quality (~2.5 bits per weight)
+# Q3_K_S, Q3_K_M, Q3_K_L: Small, decent quality (~3-4 bits)
+# Q4_K_S, Q4_K_M: Balanced - RECOMMENDED (~4-5 bits)
+# Q5_K_S, Q5_K_M: High quality (~5-6 bits)
+# Q6_K: Very high quality (~6 bits)
+# Q8_0: Near-full precision (~8 bits)
+# F16: Half precision (16 bits)
+# F32: Full precision (32 bits)
+#
+# For most use cases: Q4_K_M or Q5_K_M
+# ============================================================================
+
+# ============================================================================
+# MEMORY ESTIMATES (13B model)
+# ============================================================================
+# Q4_K_M: ~8GB VRAM
+# Q5_K_M: ~10GB VRAM
+# Q8_0: ~14GB VRAM
+# F16: ~26GB VRAM
+#
+# Add ~1-2GB for KV cache depending on context size
+# ============================================================================
+
+# ============================================================================
+# EXTENDED CONTEXT (RoPE Scaling)
+# ============================================================================
+# To extend context beyond model's native size:
+#
+# 1. Set n_ctx to desired size (e.g., 8192 for 2x native 4096)
+# 2. Set rope_freq_scale appropriately:
+#    - 2x context: rope_freq_scale: 2.0
+#    - 4x context: rope_freq_scale: 4.0
+# 3. Optionally adjust rope_freq_base (default 10000.0)
+#
+# Note: Quality may degrade with aggressive scaling
+# ============================================================================

@@ -22,10 +22,13 @@ hardware:
   quantization: "modelopt"
   tensor_parallel_size: 4
   gpu_memory_utilization: 0.90
-  attention_backend: "FLASHINFER"
+  attention_backend: "FLASH_ATTN"
   max_parallel_loading_workers: 1
 
 inference:
+  # Dataset diagram review sends exactly one saved figure crop per request.
+  limit_mm_per_prompt:
+    image: 1
   max_model_len: 524288
   # YaRN must be nested under text_config.rope_parameters — this architecture
   # (qwen4_exp) stores RoPE there; a top-level rope_scaling hf-override is ignored,

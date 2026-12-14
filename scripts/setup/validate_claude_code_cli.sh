@@ -4,7 +4,9 @@
 
 set -e
 
-GATEWAY_URL="http://10.172.249.149:8888"
+# Get local IP dynamically
+LOCAL_IP=$(ip route get 8.8.8.8 | grep -oP 'src \K\S+' 2>/dev/null || echo "127.0.0.1")
+GATEWAY_URL="http://${LOCAL_IP}:8888"
 MODEL="nemotron-3-super"
 
 echo "========================================================================="

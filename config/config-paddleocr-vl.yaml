@@ -1,0 +1,78 @@
+inference_backend: "vllm"
+# PaddleOCR-VL-0.9B — 4× RTX 6000 Ada, document parsing VLM (NaViT encoder + ERNIE-4.5-0.3B)
+#
+# SPEED DESIGN: 4 independent data-parallel replicas (1 per GPU), NOT tensor_parallel 4.
+#   - 0.9B weights (~1.8 GB BF16) fit easily on one GPU; TP=4 would add PCIe NCCL
+#     sync overhead and make it SLOWER than single-GPU.
+#   - 4 replicas = 4x throughput; gateway round-robins across ports 8002-8005.
+#     (Gateway probes only 8000-8007 for replica discovery — stay in range.)
+#
+# GPU MEMORY: qwen38-27b currently holds all 4 GPUs at gpu_memory_utilization 0.90
+#   (~3 GB free per GPU — not enough). Launch this only after qwen is stopped,
+#   or lower qwen to ~0.70 and drop gpu_memory_utilization here to ~0.25.
+#
+# RECIPE (vLLM official): --max-num-batched-tokens 16384, prefix caching OFF,
+#   mm-processor cache OFF (OCR requests don't reuse prefixes/images).
+#   llm_manager has no passthrough to DISABLE prefix caching (vLLM ≥0.11
+#   defaults it ON) or set --mm-processor-cache-gb 0 — both only add minor
+#   hashing overhead for OCR, no correctness impact.
+#
+# ENDPOINT: POST http://localhost:8888/v1/chat/completions (gateway, model
+#   "PaddleOCR-VL-0.9B" → LB across 8002-8005) or direct http://localhost:8002/v1
+#   Task prompts: "OCR:", "Table Recognition:", "Formula Recognition:",
+#                 "Chart Recognition:"  + image_url content part, temperature 0.0
+#
+# NOTE: vLLM serves only the recognition stage. Full page-level parsing needs the
+#   PP-DocLayoutV2 layout stage via the PaddleOCR client:
+#   PaddleOCRVL(vl_rec_backend="vllm-server", vl_rec_server_url="http://localhost:8002/v1")
+
+model:
+  id: "PaddlePaddle/PaddleOCR-VL"
+  served_model_name: "PaddleOCR-VL-0.9B"   # PaddleOCR client expects this exact name
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+
+replicas:
+  count: 4
+  base_port: 8002                          # replicas on 8002-8005 (qwen holds 8000)
+  gpu_groups: ["0", "1", "2", "3"]         # one replica per GPU (data parallel)
+  core_ranges: ["0-27", "28-55", "56-83", "84-111"]
+
+hardware:
+  dtype: "bfloat16"
+  tensor_parallel_size: 1                  # TP=1 per replica; DP via 4 replicas
+  gpu_memory_utilization: 0.30             # ~14 GB/GPU: 1.8 GB weights + big KV pool
+  attention_backend: "FLASHINFER"
+
+inference:
+  # OCR outputs are short; image tokens dominate the prompt. 16K is ample.
+  max_model_len: 16384
+  kv_cache_dtype: "bf16"
+
+  # Recipe: no prefix caching / image reuse for OCR workloads
+  enable_prefix_caching: false
+
+  # Batch tokens per recipe; drives throughput on dynamic-resolution images
+  max_num_batched_tokens: 16384
+  # High concurrency — many small crop-recognition requests per page.
+  # 0.9B model decodes fast; 128 in-flight/replica (512 fleet-wide) saturates GPUs.
+  max_num_seqs: 128
+
+  # One image per request (layout stage crops per element)
+  limit_mm_per_prompt:
+    image: 1
+
+  # Greedy decoding — recognition task, model card uses temperature 0
+  override_generation_config:
+    temperature: 0.0
+
+  # OCR model — no tool calling
+  enable_auto_tool_choice: false
+
+vllm:
+  # PaddleX sends per-request image preprocessing bounds for OCR crops.
+  # This service is internal and trusted, so permit those overrides.
+  extra_args:
+    - "--trust-request-mm-kwargs"
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

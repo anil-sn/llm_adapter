@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 # Runtime adapters supported by the process manager. Add a value here when a
 # new serving runtime is integrated, then register its launcher in llm_manager.
-SUPPORTED_INFERENCE_BACKENDS = {"vllm", "sglang_omni"}
+SUPPORTED_INFERENCE_BACKENDS = {"vllm", "sglang_omni", "llama_cpp", "embedder", "reranker", "karpo", "decision"}
 
 
 class ConfigError(Exception):

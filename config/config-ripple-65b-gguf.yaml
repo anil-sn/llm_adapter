@@ -1,0 +1,243 @@
+inference_backend: "llama_cpp"
+# Ripple-65B-Preview GGUF Configuration
+# AtomicChat/Ripple-65B-Preview-GGUF from HuggingFace
+# High-quality 65B model optimized for reasoning and conversation
+#
+# This config supports automatic download and serving via llama.cpp
+
+# ============================================================================
+# MODEL IDENTITY & DOWNLOAD
+# ============================================================================
+model:
+  # HuggingFace repo (used by download command)
+  id: "AtomicChat/Ripple-65B-Preview-GGUF"
+
+  # Specific GGUF file to download
+  # Available quantizations (choose one based on VRAM):
+  # - Ripple-65B-Preview-Q2_K.gguf        (~27GB) - Smallest, lowest quality
+  # - Ripple-65B-Preview-Q3_K_M.gguf      (~33GB) - Small, decent
+  # - Ripple-65B-Preview-Q4_K_M.gguf      (~40GB) - RECOMMENDED - balanced quality/size
+  # - Ripple-65B-Preview-Q5_K_M.gguf      (~47GB) - High quality
+  # - Ripple-65B-Preview-Q6_K.gguf        (~54GB) - Very high quality
+  # - Ripple-65B-Preview-Q8_0.gguf        (~68GB) - Near full precision
+  filename: "Ripple-65B-Preview-Q4_K_M.gguf"
+
+  # Local path after download (auto-set by hf_downloader.py)
+  # Will be: ~/.cache/huggingface/hub/models--AtomicChat--Ripple-65B-Preview-GGUF/snapshots/<hash>/ripple-65b-preview.Q4_K_M.gguf
+  path: null  # Auto-detected after download
+
+  # Served model name (what clients see)
+  served_model_name: "ripple-65b-preview"
+
+  # Chat template (llama.cpp auto-detects from GGUF metadata)
+  chat_template: null  # Auto from GGUF
+
+# ============================================================================
+# REPLICA CONFIGURATION
+# ============================================================================
+replicas:
+  count: 1  # Single instance for 65B model
+  base_port: 8000  # llama.cpp server port
+
+  # GPU configuration (for GPU acceleration)
+  # llama.cpp doesn't support tensor parallelism - use single GPU for best performance
+  gpu_groups: ["0"]  # Use GPU 0 only (40GB model fits in 49GB VRAM)
+
+  # CPU core affinity (optional, for performance)
+  core_ranges: ["0-111"]  # Adjust to your CPU core count
+
+# ============================================================================
+# HARDWARE SETTINGS
+# ============================================================================
+hardware:
+  # Tensor parallelism (llama.cpp doesn't use TP, but keep for compatibility)
+  tensor_parallel_size: 1
+
+  # GPU memory utilization (informational)
+  gpu_memory_utilization: 0.90
+
+# ============================================================================
+# GGUF ADAPTER SETTINGS
+# ============================================================================
+gguf_adapter:
+  # Context window size
+  # Ripple-65B supports up to 8K native context
+  # Can be extended with RoPE scaling (see below)
+  n_ctx: 8192  # 8K context (native)
+
+  # GPU layer offloading
+  # -1 = load all layers to GPU (fastest, max VRAM)
+  # 0 = CPU only (slowest, no VRAM)
+  # 35 = partial offloading (balanced)
+  #
+  # For 65B Q4_K_M (~40GB):
+  # - With 4x 49GB GPUs (196GB total): Use -1 (all layers on GPU)
+  # - With 2x 49GB GPUs (98GB total): Use -1 (should fit)
+  # - With 1x 49GB GPU: Use 35-40 layers (partial)
+  # - CPU only: Use 0
+  n_gpu_layers: -1  # All layers on GPU (4x RTX 6000 Ada = 196GB VRAM)
+
+  # CPU threads (only matters if some/all layers on CPU)
+  # null = auto-detect optimal thread count
+  n_threads: null  # Auto
+
+  # RoPE frequency scaling for extended context (optional)
+  # To extend beyond 8K context:
+  # - For 16K: set n_ctx: 16384, rope_freq_scale: 2.0
+  # - For 32K: set n_ctx: 32768, rope_freq_scale: 4.0
+  # Note: Quality may degrade with aggressive scaling
+  rope_freq_base: null   # Default: 10000.0
+  rope_freq_scale: null  # Default: 1.0 (no scaling)
+
+  # Token generation limits
+  default_max_tokens: 2048  # Default output length
+  max_output_tokens: 8192   # Maximum output length
+
+# ============================================================================
+# INFERENCE SETTINGS (for gateway adapter)
+# ============================================================================
+inference:
+  # Match context window
+  max_model_len: 8192
+
+  # Default generation parameters
+  default_max_tokens: 2048
+  max_output_tokens: 8192
+
+  # Batch settings (llama.cpp specific)
+  max_num_batched_tokens: 512
+  max_num_seqs: 1  # llama.cpp typically handles 1 request at a time
+
+# ============================================================================
+# MODEL ROUTING RULES
+# ============================================================================
+model_rules:
+  # Route Ripple model requests to GGUF adapter
+  - pattern: "ripple.*65b"
+    adapter: "gguf"
+
+# ============================================================================
+# CLUSTER SETTINGS (for gateway)
+# ============================================================================
+cluster:
+  gateway_port: 8888
+  vllm_replicas:
+    - "http://127.0.0.1:8000"  # llama.cpp server URL
+
+# ============================================================================
+# DOWNLOAD INSTRUCTIONS
+# ============================================================================
+# To download the model:
+#   LLM_CONFIG=config/config-ripple-65b-gguf.yaml uv run python scripts/setup/llm_manager.py download
+#
+# The download command will:
+# 1. Read model.id and model.filename from this config
+# 2. Download from HuggingFace to ~/.cache/huggingface/
+# 3. The downloaded file will be auto-discovered at runtime
+#
+# To download a different quantization, edit model.filename above and re-run download.
+
+# ============================================================================
+# STARTUP INSTRUCTIONS
+# ============================================================================
+# Prerequisites:
+#   pip install -e ".[gguf]"  # Installs llama-cpp-python
+#
+# To start:
+#   LLM_CONFIG=config/config-ripple-65b-gguf.yaml uv run python scripts/setup/llm_manager.py start
+#
+# To check status:
+#   LLM_CONFIG=config/config-ripple-65b-gguf.yaml uv run python scripts/setup/llm_manager.py status
+#
+# To stop:
+#   LLM_CONFIG=config/config-ripple-65b-gguf.yaml uv run python scripts/setup/llm_manager.py stop
+
+# ============================================================================
+# USAGE EXAMPLES
+# ============================================================================
+# Once running, use OpenAI-compatible API:
+#
+# curl http://localhost:8888/v1/chat/completions \
+#   -H "Content-Type: application/json" \
+#   -d '{
+#     "model": "ripple-65b-preview",
+#     "messages": [{"role": "user", "content": "Explain quantum computing"}],
+#     "max_tokens": 500
+#   }'
+#
+# Or with Python:
+#   import requests
+#   response = requests.post(
+#       "http://localhost:8888/v1/chat/completions",
+#       json={
+#           "model": "ripple-65b-preview",
+#           "messages": [{"role": "user", "content": "Hello!"}],
+#           "max_tokens": 500
+#       }
+#   )
+#   print(response.json()["choices"][0]["message"]["content"])
+
+# ============================================================================
+# MEMORY REQUIREMENTS
+# ============================================================================
+# Ripple-65B Q4_K_M (~40GB model):
+#
+# GPU Configuration (RECOMMENDED):
+# - 4x RTX 6000 Ada (49GB each = 196GB total): ✓ Plenty of headroom
+# - 2x RTX 6000 Ada (98GB total): ✓ Should fit with context
+# - 1x RTX 6000 Ada (49GB): ⚠ Tight, use smaller context or partial offload
+# - 1x RTX 4090 (24GB): ✗ Use Q3_K_M or partial CPU offload
+#
+# CPU Configuration:
+# - RAM: 64GB minimum for CPU-only mode
+# - Cores: 16+ recommended for good performance
+#
+# For other quantizations:
+# - Q2_K (~27GB): Fits in 2x GPUs easily, lower quality
+# - Q3_K_M (~33GB): Good balance for 2x GPUs
+# - Q5_K_M (~47GB): High quality, needs 2x GPUs or 1x with small context
+# - Q6_K (~54GB): Very high quality, needs 2x GPUs
+# - Q8_0 (~68GB): Near full precision, needs 2-3x GPUs
+
+# ============================================================================
+# PERFORMANCE TUNING
+# ============================================================================
+# For faster inference:
+# 1. Use more GPU layers (n_gpu_layers closer to -1)
+# 2. Reduce context size if not needed (n_ctx: 4096 instead of 8192)
+# 3. Use smaller batch size for lower latency
+# 4. Enable mlock to keep model in RAM (add --mlock to server args)
+#
+# For lower VRAM usage:
+# 1. Reduce n_gpu_layers (try 30-40 for partial offload)
+# 2. Use Q3_K_M or Q2_K quantization
+# 3. Reduce context size (n_ctx: 4096)
+#
+# For extended context (16K+):
+# 1. Set n_ctx to desired size (e.g., 16384)
+# 2. Set rope_freq_scale appropriately (e.g., 2.0 for 2x extension)
+# 3. Monitor quality degradation with long contexts
+# 4. May need to reduce max_num_seqs to 1 for memory
+
+# ============================================================================
+# TROUBLESHOOTING
+# ============================================================================
+# Out of memory:
+# - Reduce n_gpu_layers (try 35 instead of -1)
+# - Use smaller quantization (Q3_K_M instead of Q4_K_M)
+# - Reduce context (n_ctx: 4096)
+#
+# Slow inference:
+# - Increase n_gpu_layers if VRAM available
+# - Check n_threads is optimal (auto should work)
+# - Ensure GPU is being used (check nvidia-smi)
+#
+# Model not loading:
+# - Check model.filename matches available GGUF files
+# - Verify download completed successfully
+# - Check logs: logs/llama_cpp_replica_0_ripple-65b-preview.log
+#
+# Server not starting:
+# - Ensure llama-cpp-python installed: pip install -e ".[gguf]"
+# - Check port 8000 not in use: lsof -i :8000
+# - Verify CUDA available: python -c "import torch; print(torch.cuda.is_available())"

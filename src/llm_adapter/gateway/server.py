@@ -50,7 +50,34 @@ except Exception as e:
     raise
 
 app = FastAPI()
-client = httpx.AsyncClient(timeout=None)
+
+# HTTPx connection pool optimized for high concurrency
+# - max_connections: total pool size (100 replicas × 2 connections/replica)
+# - max_keepalive_connections: idle connections kept warm
+# - Prevents connection exhaustion at >100 concurrent requests
+client = httpx.AsyncClient(
+    timeout=None,
+    limits=httpx.Limits(
+        max_connections=200,
+        max_keepalive_connections=100
+    )
+)
+
+# Decision traffic: one small pool per replica. httpcore re-scans every connection of a pool on each
+# request assignment, so a single shared pool of 200 connections made /v1/decisions CPU-bound in the
+# gateway (~310 req/s) long before the replicas were busy.
+_decision_clients: dict[str, httpx.AsyncClient] = {}
+
+
+def _decision_client(replica_url: str) -> httpx.AsyncClient:
+    c = _decision_clients.get(replica_url)
+    if c is None:
+        c = _decision_clients[replica_url] = httpx.AsyncClient(
+            timeout=None,
+            limits=httpx.Limits(max_connections=256, max_keepalive_connections=256),
+        )
+    return c
+
 
 MAX_BATCH = config.get("inference", {}).get("max_num_seqs", 64)
 scheduler = PulseScheduler(max_batch_size=MAX_BATCH)
@@ -70,54 +97,120 @@ logger.info("API key authentication initialized")
 
 # Dynamic Model Discovery Cache
 MODEL_CACHE = {
-    "models": {},       # model_id_lower -> {"url": str, "exact_id": str}
+    "models": {},       # model_id_lower -> {"urls": list[str], "exact_id": str}
     "raw_data": [],     # list of model dicts for /v1/models response
     "last_updated": 0.0 # timestamp
 }
 CACHE_TTL = 5.0  # seconds
 cache_lock = asyncio.Lock()
 
+# Round-robin cursors for load balancing across replicas serving the same model
+# Lock-free: use itertools.count() which is thread-safe for incrementing
+import itertools
+_model_rr_cursors: dict[str, itertools.count] = {}
+
 async def get_active_models() -> dict:
     import time
+    now = time.time()
+
+    # Fast path: lockless cache read (copy-on-write pattern)
+    if now - MODEL_CACHE["last_updated"] < CACHE_TTL:
+        return MODEL_CACHE
+
+    # Cache expired, acquire lock to refresh
     async with cache_lock:
+        # Double-check after acquiring lock (another task may have refreshed)
         now = time.time()
         if now - MODEL_CACHE["last_updated"] < CACHE_TTL:
             return MODEL_CACHE
 
         new_models = {}
         new_raw_data = []
+        seen_model_ids = set()
 
-        # We probe ports 8000 to 8007 to find active vLLM replicas
-        # Use a short timeout so we don't block requests if replicas are offline
+        # Probe all service ports to build unified model registry:
+        # - Ports 8000-8007: vLLM/embedder replicas
+        # - Ports 8100-8107: Reranker replicas
+        # - Karpo replicas: read from config
+        # Use short timeout so offline replicas don't block requests
         async with httpx.AsyncClient(timeout=1.0) as local_client:
             tasks = []
+            probe_endpoints = {}  # port -> endpoint mapping
+
+            # Generation/embedding ports (vLLM)
             ports = list(range(8000, 8008))
+            for p in ports:
+                probe_endpoints[p] = "/v1/models"
+
+            # Reranker ports
+            for p in range(8100, 8108):
+                ports.append(p)
+                probe_endpoints[p] = "/v1/models"
+
+            # Karpo replicas (use /healthz instead of /v1/models)
+            if config.get("inference_backend") in ("karpo", "decision"):
+                replicas_cfg = config.get("replicas", {})
+                base_port = replicas_cfg.get("base_port", 18440)
+                replica_count = replicas_cfg.get("count", 1)
+                for i in range(replica_count):
+                    p = base_port + i
+                    ports.append(p)
+                    probe_endpoints[p] = "/healthz"
+
             for port in ports:
-                tasks.append(local_client.get(f"http://127.0.0.1:{port}/v1/models"))
-            
+                endpoint = probe_endpoints.get(port, "/v1/models")
+                tasks.append(local_client.get(f"http://127.0.0.1:{port}{endpoint}"))
+
             # Run all probes in parallel
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            
+
             for port, res in zip(ports, results):
                 if not isinstance(res, Exception) and res.status_code == 200:
                     try:
                         data = res.json()
                         url = f"http://127.0.0.1:{port}"
-                        # Check standard OpenAI v1/models structure: {"data": [...]}
-                        for m in data.get("data", []):
-                            m_id = m.get("id")
-                            if m_id:
-                                # Create a copy and anonymize/sanitize the root model ID to avoid exposing it
-                                m_copy = m.copy()
-                                if "root" in m_copy:
-                                    m_copy["root"] = m_id
-                                
-                                # Map the model ID to its replica URL
-                                new_models[m_id.lower()] = {
-                                    "url": url,
-                                    "exact_id": m_id
-                                }
-                                new_raw_data.append(m_copy)
+
+                        # Karpo /healthz response: {"ok": true, "model": "karpo-decision", ...}
+                        if data.get("ok") and "model" in data:
+                            # Convert Karpo health response to OpenAI model format
+                            m_id = config.get("model", {}).get("served_model_name", data["model"])
+                            m = {
+                                "id": m_id,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": "llm-adapter",
+                                "max_model_len": data.get("max_length", config.get("inference", {}).get("max_model_len", 32768))
+                            }
+                            m_key = m_id.lower()
+                            if m_key not in new_models:
+                                new_models[m_key] = {"urls": [], "exact_id": m_id}
+                            new_models[m_key]["urls"].append(url)
+                            if m_id not in seen_model_ids:
+                                seen_model_ids.add(m_id)
+                                new_raw_data.append(m)
+                        else:
+                            # Standard OpenAI v1/models structure: {"data": [...]}
+                            for m in data.get("data", []):
+                                m_id = m.get("id")
+                                if m_id:
+                                    # Create a copy and anonymize/sanitize the root model ID to avoid exposing it
+                                    m_copy = m.copy()
+                                    if "root" in m_copy:
+                                        m_copy["root"] = m_id
+
+                                    # Track all replicas serving this model for load balancing
+                                    m_key = m_id.lower()
+                                    if m_key not in new_models:
+                                        new_models[m_key] = {
+                                            "urls": [],
+                                            "exact_id": m_id
+                                        }
+                                    new_models[m_key]["urls"].append(url)
+
+                                    # Deduplicate: only add each model ID once to /v1/models response
+                                    if m_id not in seen_model_ids:
+                                        seen_model_ids.add(m_id)
+                                        new_raw_data.append(m_copy)
                     except Exception as e:
                         logger.warning(f"Error parsing models from port {port}: {e}")
 
@@ -142,6 +235,10 @@ REPLICAS = [
 
 # Round-robin cursor for distributing load across the embedder replicas.
 _embedder_rr = 0
+
+# Round-robin counter for general request routing across replicas
+import itertools
+_global_rr_counter = itertools.count()
 
 # Seconds a replica is skipped after a retryable failure before it re-enters the
 # rotation. A burst of requests should not keep hammering a GPU that just OOMed.
@@ -183,6 +280,44 @@ async def _probe_healthy_replica() -> str | None:
                 return url
     return None
 
+
+async def _select_replica_for_model(model_key: str, replica_urls: list[str]) -> str:
+    """Lock-free round-robin load balancing across replicas serving the same model.
+
+    Returns the next replica URL to use for this model. Skips replicas that
+    are in cooldown after recent failures.
+
+    Lock-free optimization: Uses itertools.count() for thread-safe incrementing
+    without blocking. Eliminates gateway bottleneck at >1,000 req/s.
+    """
+    if not replica_urls:
+        raise ValueError(f"No replicas available for model {model_key}")
+
+    if len(replica_urls) == 1:
+        return replica_urls[0]
+
+    # Initialize counter for this model if it doesn't exist
+    # Race condition here is harmless - worst case we create multiple counters
+    # and one wins. The counter itself is thread-safe.
+    if model_key not in _model_rr_cursors:
+        _model_rr_cursors[model_key] = itertools.count()
+
+    # Get next index (thread-safe increment)
+    idx = next(_model_rr_cursors[model_key]) % len(replica_urls)
+
+    # Try replicas starting from idx, skipping those in cooldown
+    for offset in range(len(replica_urls)):
+        try_idx = (idx + offset) % len(replica_urls)
+        url = replica_urls[try_idx]
+
+        # Check if this replica is in cooldown
+        cooldown = _embedder_failure_until.get(url, 0.0)
+        if _now() >= cooldown:
+            return url
+
+    # All replicas are in cooldown, return the idx one anyway
+    return replica_urls[idx]
+
 @app.get("/v1/models")
 async def list_models():
     import time
@@ -223,6 +358,171 @@ async def list_models():
             for fid in fallback_ids
         ]
     }
+
+@app.post("/v1/decisions")
+async def decisions(request: Request):
+    """
+    OpenAI Decisions API format endpoint.
+
+    Accepts:
+    {
+      "model": "karpo-decision-12B-ultra",
+      "input": "Context or scenario description",
+      "questions": [
+        {"name": "eligible", "type": "predicate", "predicate": "Is X true?"},
+        {"name": "action", "type": "choice", "question": "What to do?", "choices": [{"value": "approve"}, {"value": "deny"}]},
+        {"name": "risk", "type": "score", "question": "Risk level?", "levels": [{"label": "low"}, {"label": "high"}]}
+      ]
+    }
+
+    Returns OpenAI Decisions format with probabilities/choices/scores.
+    """
+    import time
+    import uuid
+
+    body = await request.json()
+    user = require_user_identification(request)
+
+    # Require API key for decisions endpoint
+    try:
+        require_api_key(request, api_key_manager)
+    except Exception:
+        return JSONResponse(
+            {"error": {"type": "authentication_required", "message": "Valid API key required"}},
+            status_code=401
+        )
+
+    model_name = body.get("model", "karpo-decision-12B-ultra")
+    input_text = body.get("input", "")
+    questions_list = body.get("questions", [])
+
+    if not questions_list:
+        return JSONResponse(
+            {"error": {"message": "At least one question is required"}},
+            status_code=400
+        )
+
+    # Map OpenAI Decisions format → Karpo systemone format
+    karpo_questions = {}
+    question_name_map = {}  # Track original names
+
+    for q in questions_list:
+        q_name = q.get("name", f"q{len(karpo_questions)}")
+        q_type = q.get("type", "predicate")
+        question_name_map[q_name] = q_type
+
+        if q_type == "predicate":
+            # predicate → noul (yes/no probability)
+            karpo_questions[q_name] = {
+                "type": "noul",
+                "instructions": q.get("predicate", q.get("question", ""))
+            }
+        elif q_type == "choice":
+            # choice → choice (pick from options)
+            choices_list = q.get("choices", [])
+            criteria = {c.get("value", f"opt{i}"): c.get("value", f"opt{i}") for i, c in enumerate(choices_list)}
+            karpo_questions[q_name] = {
+                "type": "choice",
+                "instructions": q.get("question", ""),
+                "criteria": criteria
+            }
+        elif q_type == "score":
+            # score → score (ordered levels)
+            karpo_questions[q_name] = {
+                "type": "score",
+                "instructions": q.get("question", "")
+            }
+        else:
+            return JSONResponse(
+                {"error": {"message": f"Unsupported question type: {q_type}"}},
+                status_code=400
+            )
+
+    # Build Karpo systemone request
+    karpo_request = {
+        "state": input_text,
+        "questions": karpo_questions
+    }
+
+    # Get active Karpo replicas
+    active_cache = await get_active_models()
+    active_models = active_cache["models"]
+
+    model_key = model_name.lower()
+    if model_key not in active_models:
+        return JSONResponse(
+            {"error": {"message": f"Model {model_name} not available"}},
+            status_code=404
+        )
+
+    # Select replica
+    replica_urls = active_models[model_key]["urls"]
+    target_url = await _select_replica_for_model(model_key, replica_urls)
+
+    # Send to Karpo /v1/systemone
+    try:
+        response = await _decision_client(target_url).post(f"{target_url}/v1/systemone", json=karpo_request)
+
+        if response.status_code != 200:
+            return JSONResponse(
+                {"error": {"message": response.text}},
+                status_code=response.status_code
+            )
+
+        karpo_response = response.json()
+        answers = karpo_response.get("answers", {})
+
+        # Map Karpo answers → OpenAI Decisions format
+        decisions_response = {
+            "id": karpo_response.get("id", f"decision-{uuid.uuid4().hex}"),
+            "object": "decision",
+            "created": int(time.time()),
+            "model": model_name,
+            "decisions": []
+        }
+
+        for q_name, answer_data in answers.items():
+            orig_type = question_name_map.get(q_name, "predicate")
+            answer_type = answer_data.get("type")
+
+            if orig_type == "predicate" and answer_type == "noul":
+                # Return probability
+                decisions_response["decisions"].append({
+                    "name": q_name,
+                    "type": "predicate",
+                    "probability": answer_data.get("noul", 0.5)
+                })
+            elif orig_type == "choice" and answer_type == "choice":
+                # Return choice + probabilities
+                decisions_response["decisions"].append({
+                    "name": q_name,
+                    "type": "choice",
+                    "choice": answer_data.get("choice"),
+                    "probabilities": answer_data.get("probabilities", {}),
+                    "confidence": answer_data.get("confidence", 0.0)
+                })
+            elif orig_type == "score" and answer_type == "score":
+                # Return score
+                decisions_response["decisions"].append({
+                    "name": q_name,
+                    "type": "score",
+                    "score": answer_data.get("score", 0.0)
+                })
+
+        # Add usage if available
+        if "usage" in karpo_response:
+            decisions_response["usage"] = karpo_response["usage"]
+
+        logger.info(f"[{user}] Decisions API: {len(questions_list)} questions processed")
+        return JSONResponse(decisions_response)
+
+    except Exception as e:
+        logger.error(f"[{user}] Decisions API error: {type(e).__name__}: {e}")
+        return JSONResponse(
+            {"error": {"message": str(e)}},
+            status_code=500
+        )
+
 
 @app.post("/v1/messages/count_tokens")
 async def count_tokens(request: Request):
@@ -266,20 +566,15 @@ async def count_tokens(request: Request):
 @app.post("/v1/embeddings")
 async def embeddings(request: Request):
     """
-    Proxy embeddings requests to the embedder backend (llm_manager).
+    Proxy embeddings requests to the embedder backend.
 
-    Only active when the current config uses the ``embedder`` backend. The
-    requests are round-robin distributed across the configured embedder
-    replicas (only routing to ready ones); the winning replica's response is
-    passed through unchanged. If the running config is not an embedder backend,
-    return 404 so the generation gateway is unaffected.
+    Gateway is backend-agnostic: it routes to whatever embedder replicas
+    are actually running (ports 8000-8007), regardless of its own config.
+    This allows the gateway to serve multiple backend types simultaneously
+    (embeddings + reranking + generation).
     """
-    if config.get("inference_backend") != "embedder":
-        return JSONResponse(
-            {"error": {"type": "invalid_request_error",
-                       "message": "embedder backend is not active for this config"}},
-            status_code=404,
-        )
+    # Don't check config.get("inference_backend") - gateway is multi-backend
+    # Instead, discover available embedder replicas from model cache
 
     try:
         user = require_api_key(request, api_key_manager)
@@ -293,8 +588,44 @@ async def embeddings(request: Request):
     if not body_bytes:
         return JSONResponse(status_code=400, content={"error": "invalid_json"})
 
-    global _embedder_rr
-    _embedder_rr = (_embedder_rr + 1) % len(REPLICAS)
+    # Parse requested model from body (if present)
+    try:
+        body_json = json.loads(body_bytes) if body_bytes else {}
+        requested_model = str(body_json.get("model", "nemotron-3-embed-8b")).lower()
+    except json.JSONDecodeError:
+        requested_model = "nemotron-3-embed-8b"
+
+    # Use the same load balancer as chat completions - proper per-model round-robin
+    active_cache = await get_active_models()
+
+    # Find the embedding model in cache
+    if requested_model in active_cache["models"]:
+        model_info = active_cache["models"][requested_model]
+        embedder_replicas = sorted(
+            [url for url in model_info.get("urls", [])
+             if 8000 <= int(url.split(":")[-1]) <= 8007],
+            key=lambda url: int(url.split(":")[-1])
+        )
+    else:
+        # Fallback: collect all embedder replicas from ports 8000-8007
+        embedder_replicas = []
+        for model_key, model_info in active_cache["models"].items():
+            for url in model_info.get("urls", []):
+                port = int(url.split(":")[-1])
+                if 8000 <= port <= 8007 and url not in embedder_replicas:
+                    embedder_replicas.append(url)
+        embedder_replicas.sort(key=lambda url: int(url.split(":")[-1]))
+
+    if not embedder_replicas:
+        logger.error(f"[{user}] No embedder replicas available for {requested_model}")
+        return JSONResponse(
+            {"error": {"type": "server_error", "message": "no embedder replica available"}},
+            status_code=503,
+        )
+
+    # Use per-model round-robin with cooldown awareness
+    selected_replica = await _select_replica_for_model(requested_model, embedder_replicas)
+    logger.info(f"[{user}] Selected replica: {selected_replica} (out of {len(embedder_replicas)} replicas)")
 
     headers = {"Content-Type": "application/json"}
     if request.headers.get("Authorization"):
@@ -307,12 +638,18 @@ async def embeddings(request: Request):
     # is cooled down so a burst doesn't keep hammering the struggling GPU.
     retry_timeout = httpx.Timeout(connect=5, read=RETRY_TIMEOUT, write=60, pool=5)
     last_response = None
-    for offset in range(len(REPLICAS)):
-        target_url = f"{REPLICAS[(_embedder_rr + offset) % len(REPLICAS)]}/v1/embeddings"
+
+    # Try selected replica first, then failover to others
+    replicas_to_try = [selected_replica] + [r for r in embedder_replicas if r != selected_replica]
+
+    for target_replica in replicas_to_try:
+        target_url = f"{target_replica}/v1/embeddings"
         cooldown = _embedder_failure_until.get(target_url, 0.0)
         if _now() < cooldown:
+            logger.debug(f"[{user}] Skipping {target_replica} (in cooldown)")
             continue
         try:
+            logger.info(f"[{user}] Sending request to {target_replica}")
             resp = await client.post(target_url, content=body_bytes, headers=headers,
                                      timeout=retry_timeout)
         except httpx.TimeoutException as e:
@@ -341,6 +678,110 @@ async def embeddings(request: Request):
     logger.error(f"[{user}] No healthy embedder replica available")
     return JSONResponse(
         {"error": {"type": "server_error", "message": "no embedder replica available"}},
+        status_code=503,
+    )
+
+
+@app.post("/v1/rerank")
+async def rerank(request: Request):
+    """
+    Proxy reranking requests to the reranker backend.
+
+    Routes requests to BGE-Reranker-v2-M3 or other reranker models running on
+    ports 8100-8107. Load balances across replicas with automatic failover.
+
+    Request:
+        {"query": "...", "documents": ["...", ...], "top_n": 10, "model": "bge-reranker-v2-m3"}
+
+    Response:
+        {"object": "list", "results": [{"index": 0, "relevance_score": 0.98, "document": {...}}]}
+    """
+    try:
+        user = require_api_key(request, api_key_manager)
+    except Exception as e:
+        if hasattr(e, 'status_code') and hasattr(e, 'detail'):
+            return JSONResponse(status_code=e.status_code, content=e.detail)
+        else:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "authentication_required", "message": "API key required"}
+            )
+
+    body_bytes = await request.body()
+    if not body_bytes:
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+
+    try:
+        body = json.loads(body_bytes)
+    except json.JSONDecodeError:
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+
+    # Discover reranker replicas from the model cache
+    active_cache = await get_active_models()
+    requested_model = str(body.get("model", "bge-reranker-v2-m3")).lower()
+
+    # Find reranker model in active models
+    reranker_replicas = []
+    if requested_model in active_cache["models"]:
+        reranker_replicas = active_cache["models"][requested_model]["urls"]
+    else:
+        # Fallback: probe ports 8100-8107 for any reranker
+        reranker_replicas = [f"http://127.0.0.1:{p}" for p in range(8100, 8108)]
+
+    if not reranker_replicas:
+        logger.error(f"[{user}] No reranker replica found for model '{requested_model}'")
+        return JSONResponse(
+            {"error": {"type": "not_found_error", "message": f"No reranker found for model '{requested_model}'"}},
+            status_code=404,
+        )
+
+    # Round-robin with retry on failures (similar to embeddings)
+    headers = {"Content-Type": "application/json"}
+    if request.headers.get("Authorization"):
+        headers["Authorization"] = request.headers["Authorization"]
+
+    retry_timeout = httpx.Timeout(connect=5, read=120, write=60, pool=5)
+    last_response = None
+
+    for replica_url in reranker_replicas:
+        target_url = f"{replica_url}/v1/rerank"
+        cooldown = _embedder_failure_until.get(target_url, 0.0)
+        if _now() < cooldown:
+            continue
+
+        try:
+            resp = await client.post(target_url, content=body_bytes, headers=headers, timeout=retry_timeout)
+        except httpx.TimeoutException as e:
+            logger.error(f"[{user}] Timeout reaching reranker {target_url}: {e}")
+            _set_failure(target_url)
+            continue
+        except httpx.RequestError as e:
+            logger.error(f"[{user}] Connection error to reranker {target_url}: {e}")
+            _set_failure(target_url)
+            continue
+
+        last_response = resp
+        if resp.status_code >= 500:
+            logger.error(f"[{user}] Reranker {target_url} returned {resp.status_code}")
+            _set_failure(target_url)
+            continue
+
+        # Success or 4xx (validation error)
+        return JSONResponse(
+            content=resp.json() if resp.text else {},
+            status_code=resp.status_code
+        )
+
+    # All replicas failed
+    if last_response is not None:
+        return JSONResponse(
+            content=last_response.json() if last_response.text else {"error": "reranking failed"},
+            status_code=last_response.status_code,
+        )
+
+    logger.error(f"[{user}] No healthy reranker replica available")
+    return JSONResponse(
+        {"error": {"type": "server_error", "message": "no reranker replica available"}},
         status_code=503,
     )
 
@@ -385,7 +826,8 @@ async def proxy_router(request: Request, path: str):
         # For GET requests, use optional detection (for logging purposes)
         user = user_detector.detect_user(request)
 
-    replica_idx = 0
+    # Round-robin load balancing across replicas
+    replica_idx = next(_global_rr_counter) % len(REPLICAS)
     body_bytes = await request.body()
     try:
         body = json.loads(body_bytes) if body_bytes else {}
@@ -475,37 +917,43 @@ async def proxy_router(request: Request, path: str):
 
         target_model_name = None
         target_replica_url = None
+        selected_model_key = None
 
         # 1. Exact Match
         if requested_model_lower in active_models:
+            selected_model_key = requested_model_lower
             target_model_name = active_models[requested_model_lower]["exact_id"]
-            target_replica_url = active_models[requested_model_lower]["url"]
         else:
             # 2. Heuristic fallback based on query terms
             if "reasoner" in requested_model_lower or "qwq" in requested_model_lower or "think" in requested_model_lower:
                 # Look for a reasoning model (any model containing reasoner or qwq)
                 reasoner_models = [m for m in active_models.keys() if "reasoner" in m or "qwq" in m]
                 if reasoner_models:
+                    selected_model_key = reasoner_models[0]
                     target_model_name = active_models[reasoner_models[0]]["exact_id"]
-                    target_replica_url = active_models[reasoner_models[0]]["url"]
             elif "coder" in requested_model_lower:
                 # Look for a coder model
                 coder_models = [m for m in active_models.keys() if "coder" in m or "qwen" in m and "qwq" not in m]
                 if coder_models:
+                    selected_model_key = coder_models[0]
                     target_model_name = active_models[coder_models[0]]["exact_id"]
-                    target_replica_url = active_models[coder_models[0]]["url"]
 
             # 3. If no specific match found, fallback to standard non-reasoning models first
             if not target_model_name:
                 non_reasoners = [m for m in active_models.keys() if "reasoner" not in m and "qwq" not in m]
                 if non_reasoners:
+                    selected_model_key = non_reasoners[0]
                     target_model_name = active_models[non_reasoners[0]]["exact_id"]
-                    target_replica_url = active_models[non_reasoners[0]]["url"]
                 elif active_models:
                     # Absolute fallback to first available
                     first_model_key = list(active_models.keys())[0]
+                    selected_model_key = first_model_key
                     target_model_name = active_models[first_model_key]["exact_id"]
-                    target_replica_url = active_models[first_model_key]["url"]
+
+        # Load balance across replicas serving the selected model
+        if selected_model_key and selected_model_key in active_models:
+            replica_urls = active_models[selected_model_key]["urls"]
+            target_replica_url = await _select_replica_for_model(selected_model_key, replica_urls)
 
         # 4. If absolutely nothing is running, fall back to hardcoded defaults
         if not target_model_name or not target_replica_url:
@@ -540,6 +988,9 @@ async def proxy_router(request: Request, path: str):
             # has already rendered an equivalent raw prompt.
             if getattr(adapter, "uses_completions_endpoint", False):
                 vllm_path = "/v1/completions"
+            # Karpo uses /v1/systemone endpoint instead of /v1/chat/completions
+            elif adapter.__class__.__name__ == "KarpoAdapter":
+                vllm_path = "/v1/systemone"
             target_url = f"{target_replica_url}{vllm_path}"
 
             # Log what we're sending to vLLM for debugging
@@ -603,53 +1054,109 @@ async def proxy_router(request: Request, path: str):
                         pass
                 return StreamingResponse(stream_wrapper(), media_type="text/event-stream")
             else:
-                try:
-                    resp = await client.post(target_url, json=refined_request, timeout=None)
-                    if resp.status_code != 200:
-                        logger.error(f"[{user}] vLLM Error: HTTP {resp.status_code} - {resp.text[:300]}")
-                        # Log the exact request that caused the error
-                        logger.error(f"Request body sent: {json.dumps(refined_request, indent=2)[:2000]}")
-                        return JSONResponse(resp.json() if resp.text else {"error": resp.text}, status_code=resp.status_code)
-                    resp_json = resp.json()
-                    # Normalize response through adapter for proper format
-                    resp_json = adapter.normalize_response(resp_json)
-                    usage = resp_json.get("usage", {})
-                    api_key_info = getattr(request.state, 'api_key', 'unknown')
-                    logger.info(f"[{user}] Response: {usage.get('input_tokens', 0) + usage.get('output_tokens', 0)} tokens - Input: {usage.get('input_tokens', 0)}, Output: {usage.get('output_tokens', 0)} - Key: {api_key_info}")
+                # Retry non-streaming requests on replica failures (5xx, connection errors)
+                # Try other replicas serving the same model before failing
+                if selected_model_key and selected_model_key in active_models:
+                    replica_urls = active_models[selected_model_key]["urls"]
+                else:
+                    replica_urls = [target_replica_url]
 
-                    # If client requested streaming but we forced non-streaming, convert to SSE
-                    if client_requested_streaming:
-                        async def fake_stream():
-                            # Convert non-streaming response to SSE format
-                            # This happens when tools force non-streaming but client expects SSE
-                            yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': resp_json.get('id'), 'type': 'message', 'role': 'assistant', 'content': [], 'model': resp_json.get('model'), 'usage': usage}})}\n\n".encode()
+                # Start with the replica chosen by the round-robin selector.
+                # The previous loop iterated discovery order instead, silently
+                # routing every healthy non-streaming request to the first
+                # replica (usually GPU 0).
+                retry_urls = [target_replica_url] + [
+                    url for url in replica_urls if url != target_replica_url
+                ]
 
-                            for idx, block in enumerate(resp_json.get('content', [])):
-                                if block['type'] == 'text':
-                                    yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode()
-                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'text_delta', 'text': block['text']}})}\n\n".encode()
-                                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n".encode()
-                                elif block['type'] == 'tool_use':
-                                    yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx, 'content_block': {'type': 'tool_use', 'id': block['id'], 'name': block['name'], 'input': {}}})}\n\n".encode()
-                                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}})}\n\n".encode()
-                                    yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n".encode()
+                last_error_response = None
+                last_error_status = 500
 
-                            yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': resp_json.get('stop_reason'), 'stop_sequence': None}, 'usage': {'output_tokens': usage.get('output_tokens', 0)}})}\n\n".encode()
-                            yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n".encode()
+                for attempt, retry_url in enumerate(retry_urls):
+                    # Skip replicas in cooldown (except on first attempt which uses selected replica)
+                    if attempt > 0:
+                        cooldown = _embedder_failure_until.get(retry_url, 0.0)
+                        if _now() < cooldown:
+                            continue
 
-                        return StreamingResponse(fake_stream(), media_type="text/event-stream")
+                    # Construct the target URL with the retry replica
+                    retry_target = f"{retry_url}{vllm_path}"
 
-                    return JSONResponse(resp_json)
-                except Exception as e:
-                    logger.error(f"[{user}] Request Error: {e}")
-                    error_response = {
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": str(e)
-                        }
-                    }
-                    return JSONResponse(error_response, status_code=500)
+                    try:
+                        resp = await client.post(retry_target, json=refined_request, timeout=None)
+
+                        # 4xx errors are not retryable (client errors)
+                        if 400 <= resp.status_code < 500:
+                            logger.error(f"[{user}] Client Error: HTTP {resp.status_code} - {resp.text[:300]}")
+                            logger.error(f"Request body: {json.dumps(refined_request, indent=2)[:2000]}")
+                            return JSONResponse(resp.json() if resp.text else {"error": resp.text}, status_code=resp.status_code)
+
+                        # 5xx errors are retryable
+                        if resp.status_code >= 500:
+                            logger.warning(f"[{user}] Replica {retry_url} failed with {resp.status_code}, trying next...")
+                            _set_failure(retry_url)
+                            last_error_response = resp
+                            last_error_status = resp.status_code
+                            continue
+
+                        # Success
+                        resp_json = resp.json()
+                        resp_json = adapter.normalize_response(resp_json)
+                        usage = resp_json.get("usage", {})
+                        api_key_info = getattr(request.state, 'api_key', 'unknown')
+                        logger.info(f"[{user}] Response: {usage.get('input_tokens', 0) + usage.get('output_tokens', 0)} tokens - Input: {usage.get('input_tokens', 0)}, Output: {usage.get('output_tokens', 0)} - Key: {api_key_info}")
+
+                        # If client requested streaming but we forced non-streaming, convert to SSE
+                        if client_requested_streaming:
+                            async def fake_stream():
+                                # Convert non-streaming response to SSE format
+                                # This happens when tools force non-streaming but client expects SSE
+                                yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': resp_json.get('id'), 'type': 'message', 'role': 'assistant', 'content': [], 'model': resp_json.get('model'), 'usage': usage}})}\n\n".encode()
+
+                                for idx, block in enumerate(resp_json.get('content', [])):
+                                    if block['type'] == 'text':
+                                        yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode()
+                                        yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'text_delta', 'text': block['text']}})}\n\n".encode()
+                                        yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n".encode()
+                                    elif block['type'] == 'tool_use':
+                                        yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': idx, 'content_block': {'type': 'tool_use', 'id': block['id'], 'name': block['name'], 'input': {}}})}\n\n".encode()
+                                        yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}})}\n\n".encode()
+                                        yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': idx})}\n\n".encode()
+
+                                yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': resp_json.get('stop_reason'), 'stop_sequence': None}, 'usage': {'output_tokens': usage.get('output_tokens', 0)}})}\n\n".encode()
+                                yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n".encode()
+
+                            return StreamingResponse(fake_stream(), media_type="text/event-stream")
+
+                        return JSONResponse(resp_json)
+
+                    except httpx.TimeoutException as e:
+                        logger.warning(f"[{user}] Timeout on {retry_url}: {e}")
+                        _set_failure(retry_url)
+                        continue
+                    except httpx.RequestError as e:
+                        logger.warning(f"[{user}] Connection error to {retry_url}: {e}")
+                        _set_failure(retry_url)
+                        continue
+                    except Exception as e:
+                        logger.error(f"[{user}] Unexpected error on {retry_url}: {e}")
+                        last_error_response = None
+                        last_error_status = 500
+                        continue
+
+                # All replicas failed
+                if last_error_response:
+                    logger.error(f"[{user}] All replicas failed. Last error: {last_error_response.text[:300]}")
+                    return JSONResponse(
+                        last_error_response.json() if last_error_response.text else {"error": "all replicas failed"},
+                        status_code=last_error_status
+                    )
+                else:
+                    logger.error(f"[{user}] All replicas unavailable")
+                    return JSONResponse(
+                        {"error": {"type": "server_error", "message": "all replicas unavailable"}},
+                        status_code=503
+                    )
         except Exception as e:
             logger.error(f"[{user}] Unexpected Error: {e}")
             error_response = {
@@ -660,6 +1167,26 @@ async def proxy_router(request: Request, path: str):
                 }
             }
             return JSONResponse(error_response, status_code=500)
+
+    # Responses requests bypass the model adapters, so apply their configured
+    # output budget here before forwarding to vLLM.
+    if request.method == "POST" and path.strip("/") == "v1/responses" and isinstance(body, dict):
+        inference_config = config.get("inference", {})
+        default_limit = inference_config.get("default_max_tokens")
+        maximum_limit = inference_config.get("max_output_tokens")
+        limit = body.get("max_output_tokens")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            return JSONResponse(
+                {"error": {"message": "max_output_tokens must be a positive integer", "type": "invalid_request_error"}},
+                status_code=400,
+            )
+        if limit is None and isinstance(default_limit, int) and not isinstance(default_limit, bool) and default_limit > 0:
+            limit = default_limit
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            if isinstance(maximum_limit, int) and not isinstance(maximum_limit, bool) and maximum_limit > 0:
+                limit = min(limit, maximum_limit)
+            body["max_output_tokens"] = limit
+            body_bytes = json.dumps(body).encode("utf-8")
 
     # Direct passthrough
     target_url = f"{REPLICAS[replica_idx]}/{path}"
@@ -688,4 +1215,10 @@ async def proxy_router(request: Request, path: str):
 if __name__ == "__main__":
     port = config["cluster"]["gateway_port"]
     logger.info(f"Nemo-Gateway ACTIVE on port {port}")
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    # cluster.gateway_workers > 1 runs that many gateway processes behind one port (default 1 = unchanged).
+    # Per-process state (model cache, round-robin cursors) is independent; replicas stay evenly loaded.
+    workers = int(config["cluster"].get("gateway_workers", 1))
+    if workers > 1:
+        uvicorn.run("llm_adapter.gateway.server:app", host="0.0.0.0", port=port, workers=workers, log_level="warning")
+    else:
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")

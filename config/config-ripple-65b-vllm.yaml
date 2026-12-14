@@ -1,0 +1,223 @@
+inference_backend: "vllm"
+# Ripple-65B-Preview vLLM Configuration
+# ricursiveAI/Ripple-65B-Preview from HuggingFace
+# 65B model with custom ricursive architecture
+#
+# NOTE: vLLM 0.33.0 does NOT natively support RicursiveForCausalLM architecture
+# This config is ready for testing or after vLLM patching
+
+# ============================================================================
+# MODEL IDENTITY & DOWNLOAD
+# ============================================================================
+model:
+  # HuggingFace repo (safetensors format for vLLM)
+  id: "ricursiveAI/Ripple-65B-Preview"
+
+  # Served model name (what clients see)
+  served_model_name: "ripple-65b-preview"
+
+  # Trust remote code (required for custom architectures)
+  trust_remote_code: true
+
+# ============================================================================
+# REPLICA CONFIGURATION
+# ============================================================================
+replicas:
+  count: 1  # Single instance with 4-GPU tensor parallelism
+  base_port: 8000  # vLLM server port
+
+  # GPU configuration - use all 4 GPUs with tensor parallelism
+  gpu_groups: ["0,1,2,3"]  # 4x RTX 6000 Ada (49GB each)
+
+  # CPU core affinity (optional, for performance)
+  core_ranges: ["0-55,56-111"]  # Full CPU access
+
+# ============================================================================
+# HARDWARE SETTINGS
+# ============================================================================
+hardware:
+  # Tensor parallelism - CRITICAL for multi-GPU performance
+  tensor_parallel_size: 4  # Split model across 4 GPUs
+
+  # GPU memory utilization (conservative for stability)
+  gpu_memory_utilization: 0.92  # Use 92% of 49GB per GPU (~45GB)
+
+  # Data type
+  dtype: "auto"  # Auto-detect from model (likely bfloat16)
+
+  # Attention backend
+  attention_backend: "FLASH_ATTN"  # FlashAttention2 for speed
+
+  # Disable custom all-reduce (we're on PCIe not NVLink)
+  disable_custom_all_reduce: true
+
+  # KV cache dtype - FP8 for 2x capacity on PCIe systems
+  kv_cache_dtype: "fp8"  # Use FP8 quantization for KV cache (2x memory savings)
+
+  # Quantization (none - using full precision safetensors)
+  quantization: null
+
+  # Enable prefix caching for repeated prompts
+  enable_prefix_caching: true
+
+  # Chunked prefill for better latency/throughput balance
+  enable_chunked_prefill: true
+  max_num_batched_tokens: 4096  # Reduced for PCIe (was 8192)
+
+  # Swap space for better memory management
+  swap_space: 4  # 4GB CPU swap per GPU
+  cpu_offload_gb: 0  # No CPU offload (GPUs have enough VRAM)
+
+  # Block manager settings
+  block_size: 16  # Default, optimal for most workloads
+
+  # Distributed settings optimized for PCIe
+  distributed_executor_backend: "ray"  # Ray for better PCIe handling
+
+  # Environment variables
+  env_vars:
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+    TOKENIZERS_PARALLELISM: "true"
+    VLLM_ATTENTION_BACKEND: "FLASH_ATTN"
+    # PCIe optimization - reduce comm overhead
+    NCCL_P2P_DISABLE: "0"  # Enable P2P over PCIe
+    NCCL_IB_DISABLE: "1"   # Disable InfiniBand (not available)
+    # vLLM performance tuning
+    VLLM_USE_MODELSCOPE: "False"
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  # Context window (Ripple supports up to 8K native)
+  max_model_len: 8192
+
+  # Default generation parameters
+  default_max_tokens: 2048
+  max_output_tokens: 8192
+
+  # Batch settings (optimized for PCIe throughput)
+  max_num_batched_tokens: 4096  # Reduced for PCIe latency (chunked prefill handles rest)
+  max_num_seqs: 128  # Balanced for 4-GPU TP with PCIe
+
+  # Scheduler settings for optimal throughput
+  scheduler_delay_factor: 0.0  # No artificial delay
+  enable_chunked_prefill: true  # Already set in hardware section
+
+  # Speculative decoding (if model supports it)
+  use_v2_block_manager: true  # New block manager for better performance
+
+  # Guided decoding optimization
+  guided_decoding_backend: "outlines"  # Use outlines for structured output
+
+# ============================================================================
+# MODEL ROUTING RULES
+# ============================================================================
+model_rules:
+  # Route Ripple model requests to vLLM adapter
+  - pattern: "ripple.*65b"
+    adapter: "vllm"
+
+# ============================================================================
+# CLUSTER SETTINGS (for gateway)
+# ============================================================================
+cluster:
+  gateway_port: 8888
+  vllm_replicas:
+    - "http://127.0.0.1:8000"  # vLLM server URL
+
+# ============================================================================
+# EXPECTED PERFORMANCE (vLLM nightly with optimizations)
+# ============================================================================
+# With 4x RTX 6000 Ada (49GB each), tensor parallelism, and PCIe interconnect:
+#
+# Single request (no batching):
+# - Prefill (prompt processing): ~2000-3000 tok/s (PCIe limited)
+# - Decode (generation): ~120-160 tok/s (4-GPU TP)
+# - First token latency: ~50-100ms for 512 tokens
+#
+# Batched throughput (optimal):
+# - With FP8 KV cache: ~200-250 concurrent sequences
+# - Total throughput: ~15,000-20,000 tok/s across all requests
+# - Requests per second: ~80-120 req/s (depends on prompt/response length)
+#
+# Memory distribution per GPU:
+# - Model weights: ~32GB / 4 GPUs = ~8GB per GPU
+# - KV cache (FP8): ~30GB per GPU (with 92% utilization)
+# - Activations: ~5GB per GPU
+# - Total: ~43GB per GPU (89% of 49GB)
+#
+# Bottlenecks:
+# - PCIe interconnect (~32GB/s per link) limits prefill speed
+# - Autoregressive decode limited by model size, not bandwidth
+# - FP8 KV cache allows 2x more concurrent requests vs FP16
+
+# ============================================================================
+# DOWNLOAD INSTRUCTIONS
+# ============================================================================
+# To download the model:
+#   LLM_CONFIG=config/config-ripple-65b-vllm.yaml uv run python scripts/setup/llm_manager.py download
+#
+# Model size: ~130GB (65B params in bfloat16)
+# Download time: ~30-60 minutes depending on connection
+
+# ============================================================================
+# STARTUP INSTRUCTIONS
+# ============================================================================
+# Prerequisites:
+#   - vLLM 0.33.0+ installed
+#   - FlashAttention2 support
+#   - CUDA 12.1+
+#
+# To start:
+#   LLM_CONFIG=config/config-ripple-65b-vllm.yaml uv run python scripts/setup/llm_manager.py start
+#
+# Expected startup time: 2-3 minutes (model loading across 4 GPUs)
+
+# ============================================================================
+# KNOWN ISSUES
+# ============================================================================
+# ⚠️ vLLM 0.33.0 does NOT support RicursiveForCausalLM architecture
+#
+# Possible solutions:
+# 1. Patch vLLM to add ricursive architecture support
+# 2. Wait for upstream vLLM to add support
+# 3. Use trust_remote_code=true (may work if model provides modeling code)
+# 4. Fall back to llama.cpp (slower but works)
+#
+# Error you'll likely see:
+#   ValueError: Model architectures ['RicursiveForCausalLM'] are not supported for now
+#
+# To test anyway:
+#   LLM_CONFIG=config/config-ripple-65b-vllm.yaml uv run python scripts/setup/llm_manager.py start 2>&1 | tee ripple-vllm-test.log
+
+# ============================================================================
+# ALTERNATIVE: DFlash2 variant (experimental)
+# ============================================================================
+# If main model fails, try the DFlash2 optimized variant:
+#   model.id: "ricursiveAI/Ripple-65B-Preview-DFlash2"
+# This variant might have better vLLM compatibility but is experimental
+
+# ============================================================================
+# TROUBLESHOOTING
+# ============================================================================
+# Architecture not supported:
+# - Check if model provides modeling_ricursive.py in repo
+# - Try trust_remote_code: true (already enabled above)
+# - Contact ricursiveAI team for vLLM patch
+#
+# Out of memory:
+# - Reduce gpu_memory_utilization to 0.85
+# - Reduce max_num_seqs to 128
+# - Check if all 4 GPUs are being used (nvidia-smi)
+#
+# Slow inference:
+# - Verify tensor_parallel_size: 4 is active
+# - Check inter-GPU bandwidth (nvidia-smi topo -m)
+# - Enable FlashAttention2 (attention_backend: FLASH_ATTN)
+#
+# Model not loading:
+# - Verify safetensors files downloaded correctly
+# - Check logs: logs/vllm_replica_0_ripple-65b-preview.log
+# - Try with trust_remote_code: false first

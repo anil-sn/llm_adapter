@@ -20,7 +20,7 @@ from pathlib import Path
 # choice to disable or tune it in the environment.
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import snapshot_download, hf_hub_download
 
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
@@ -52,10 +52,69 @@ def check_disk_space(path, required_gb=100):
         return False
     return True
 
-def download_model(model_id, local_dir=None, token=None):
+def download_gguf_file(model_id, filename, token=None):
+    """
+    Downloads a single GGUF file from a HuggingFace repo.
+    """
+    print(f"--- Starting GGUF Download ---")
+    print(f"Repo: {model_id}")
+    print(f"File: {filename}")
+    print(f"Engine: Hugging Face Hub")
+    print(f"Resume: Enabled (safe to interrupt and restart)")
+
+    # Estimate size based on quantization
+    size_estimates = {
+        "Q2_K": "~25-30GB",
+        "Q3_K": "~30-35GB",
+        "Q4_K": "~38-45GB",
+        "Q5_K": "~45-50GB",
+        "Q6_K": "~50-55GB",
+        "Q8_0": "~65-70GB",
+    }
+    quant = next((q for q in size_estimates.keys() if q in filename), "Unknown")
+    estimated_size = size_estimates.get(quant, "Unknown")
+    print(f"Quantization: {quant}")
+    print(f"Estimated Size: {estimated_size}")
+    print(f"\nDownloading single file (GGUF)...")
+    print(f"Download location: ~/.cache/huggingface/hub/")
+    print()
+
+    try:
+        path = hf_hub_download(
+            repo_id=model_id,
+            filename=filename,
+            token=token,
+            resume_download=True,
+        )
+        print(f"\n{'='*70}")
+        print(f"✓ Success! GGUF file downloaded to:")
+        print(f"  {path}")
+        print(f"{'='*70}\n")
+        print("You can now start the model with:")
+        print(f"  LLM_CONFIG=config/config-ripple-65b-gguf.yaml uv run python scripts/setup/llm_manager.py start")
+        print()
+        return path
+    except Exception as e:
+        print(f"\n{'='*70}")
+        print(f"✗ Error downloading GGUF file: {e}")
+        print(f"{'='*70}\n")
+
+        if "401" in str(e) or "403" in str(e):
+            print("Authentication error. Try setting HF_TOKEN:")
+            print("  export HF_TOKEN=hf_your_token_here")
+
+        sys.exit(1)
+
+
+def download_model(model_id, local_dir=None, token=None, filename=None):
     """
     Downloads the model using Hugging Face Xet for maximum speed.
+    If filename is specified, downloads only that GGUF file.
     """
+    # If filename specified, this is a GGUF single-file download
+    if filename:
+        return download_gguf_file(model_id, filename, token)
+
     print(f"--- Starting Download ---")
     print(f"Model: {model_id}")
     print(f"Engine: Hugging Face Xet high-performance mode (16 workers)")
@@ -132,21 +191,25 @@ Examples:
     model_id = args.model or config["model"]["id"]
     local_path = args.path or config["model"].get("path")
     token = args.token or os.environ.get("HF_TOKEN")
+    filename = config["model"].get("filename")  # For GGUF files
 
     print(f"\n{'='*70}")
     print("LLM Orchestrator - Model Downloader")
     print(f"{'='*70}")
     print(f"Model: {model_id}")
+    if filename:
+        print(f"File: {filename} (GGUF)")
     if os.environ.get("LLM_CONFIG"):
         print(f"Config: {os.environ.get('LLM_CONFIG')}")
     print(f"{'='*70}\n")
 
-    # Safety check
+    # Safety check (GGUF files are typically smaller)
     download_root = local_path if local_path else os.path.expanduser("~/.cache/huggingface")
     if not args.force:
-        check_disk_space(download_root, required_gb=200)  # Qwen is ~200GB
+        required_space = 50 if filename else 200  # GGUF files ~50GB, full models ~200GB
+        check_disk_space(download_root, required_gb=required_space)
 
-    download_model(model_id, local_dir=local_path, token=token)
+    download_model(model_id, local_dir=local_path, token=token, filename=filename)
 
 if __name__ == "__main__":
     main()

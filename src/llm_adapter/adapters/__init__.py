@@ -20,6 +20,8 @@ from .nemotron_adapter import NemotronAdapter
 from .openai_adapter import OpenAIAdapter
 from .qwen_adapter import QwenAdapter
 from .laguna_adapter import LagunaAdapter
+from .gguf_adapter import GGUFAdapter
+from .karpo_adapter import KarpoAdapter
 
 __all__ = [
     "ClaudeAdapter",
@@ -29,4 +31,6 @@ __all__ = [
     "OpenAIAdapter",
     "QwenAdapter",
     "LagunaAdapter",
+    "GGUFAdapter",
+    "KarpoAdapter",
 ]

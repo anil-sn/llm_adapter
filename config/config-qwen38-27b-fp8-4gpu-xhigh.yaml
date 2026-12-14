@@ -1,0 +1,91 @@
+inference_backend: "vllm"
+# Qwen3.8-27B-FP8 — 4× RTX 6000 Ada, 1M YaRN, xhigh reasoning
+#
+# FP8 quantized model with maximum reasoning quality.
+# Native 262K extended to 1M via YaRN (4x scaling).
+
+model:
+  id: "Qwen/Qwen3.8-27B-FP8"
+  served_model_name: "reasoning-xhigh"
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+  engine_preference: "v0"
+  chat_template: "config/qwen_fixed.jinja"
+
+replicas:
+  count: 1
+  gpu_groups: ["0,1,2,3"]
+  core_ranges: ["0-111"]
+
+hardware:
+  dtype: "auto"
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.90
+  attention_backend: "FLASHINFER"
+  max_parallel_loading_workers: 1
+
+inference:
+  # 1M context via YaRN 4x scaling (native: 262K)
+  max_model_len: 1000000
+
+  # YaRN RoPE scaling - nested under text_config.rope_parameters for qwen4_exp arch
+  hf_overrides:
+    text_config:
+      rope_parameters:
+        mrope_interleaved: true
+        mrope_section: [11, 11, 10]
+        rope_type: "yarn"
+        rope_theta: 10000000
+        partial_rotary_factor: 0.25
+        factor: 4.0
+        original_max_position_embeddings: 262144
+
+  # FP8 KV cache for memory efficiency
+  kv_cache_dtype: "fp8"
+
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  max_num_batched_tokens: 32768
+  max_num_seqs: 8
+
+  # MTP speculative decoding for 1.5-2x speedup
+  speculative_decoding:
+    method: "mtp"
+    num_speculative_tokens: 3
+
+  # Reasoning features
+  enable_thinking: true
+  reasoning_parser: "qwen3"
+  tool_call_parser: "qwen3_coder"
+  enable_auto_tool_choice: true
+
+  # Model-card validated sampling for thinking models
+  override_generation_config:
+    temperature: 1.0
+    top_p: 0.95
+
+  # Maximum reasoning quality (xhigh effort)
+  default_max_tokens: 32768
+  max_output_tokens: 32768
+  default_chat_template_kwargs:
+    reasoning_effort: "xhigh"
+
+vllm:
+  env:
+    # Extended context support (1M via YaRN)
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+
+    # FP8 execution
+    VLLM_FP8_ACTIVATION: "1"
+
+    # FlashInfer compatibility
+    FLASHINFER_DISABLE_VERSION_CHECK: "1"
+
+    # PyTorch memory optimization
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+
+    # NCCL settings for 4-GPU TP on PCIe
+    NCCL_P2P_DISABLE: "1"
+    NCCL_PROTO: "simple"
+    NCCL_IB_DISABLE: "1"
+    NCCL_DEBUG: "WARN"

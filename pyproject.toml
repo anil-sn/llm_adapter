@@ -38,10 +38,10 @@ dependencies = [
     "pyyaml>=6.0.3",
     "setuptools-rust>=1.12.1",
     "setuptools-scm>=10.0.5",
-    "torch==2.13.0",
+    "torch==2.14.0",
     "transformers>=5.16.1",
     "uvicorn>=0.44.0",
-    "vllm==0.32.0",
+    "vllm==0.35.0",
     "wheel>=0.47.0",
     "whichllm",
 ]
@@ -55,6 +55,9 @@ dev = [
 ]
 tools = [
     "ddgs>=1.0.0",  # Web search tool (renamed from duckduckgo-search)
+]
+gguf = [
+    "llama-cpp-python>=0.2.0",  # GGUF model support via llama.cpp
 ]
 
 [project.urls]

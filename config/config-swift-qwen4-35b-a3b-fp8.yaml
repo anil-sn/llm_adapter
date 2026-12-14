@@ -1,0 +1,47 @@
+# UkisAI Swift Qwen4 FP8 on four 48 GB L40S GPUs.
+# Requires a Qwen4-capable vLLM build; installed vLLM 0.35.0 lacks this
+# model architecture and qwen4 parsers. This profile has not been tested.
+# 262K is the model card's serving recommendation; input plus output must fit.
+inference_backend: "vllm"
+model:
+  id: "ukisai/Swift-Qwen4-35B-A3B-FP8"
+  served_model_name: "swift-qwen4-35b-a3b-fp8"
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+replicas:
+  count: 1
+  gpu_groups: ["0,1,2,3"]
+  core_ranges: ["0-111"]
+hardware:
+  dtype: "bfloat16"
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.90
+  attention_backend: null
+  disable_custom_all_reduce: true
+  env_vars:
+    VLLM_LOGGING_LEVEL: "INFO"
+    VLLM_CONFIGURE_LOGGING: "1"
+inference:
+  max_model_len: 262144
+  kv_cache_dtype: "auto"
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  max_num_batched_tokens: 8192
+  max_num_seqs: 2
+  enable_thinking: true
+  reasoning_parser: "qwen4"
+  enable_auto_tool_choice: true
+  tool_call_parser: "qwen4"
+  default_chat_template_kwargs:
+    reasoning_effort: "xhigh"
+  override_generation_config:
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 20
+    min_p: 0.0
+    presence_penalty: 0.0
+    repetition_penalty: 1.0
+vllm:
+  extra_args:
+    - "--speculative-config"
+    - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'

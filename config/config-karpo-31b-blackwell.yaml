@@ -1,0 +1,149 @@
+# Karpo Decision 31B - Blackwell Optimized
+# Flagship decision model for sm_120 GPUs (H100, B100, B200)
+# Triton attention for 2x faster long-context decisions
+
+# ============================================================================
+# INFERENCE BACKEND
+# ============================================================================
+inference_backend: "karpo"
+
+# ============================================================================
+# MODEL CONFIGURATION
+# ============================================================================
+model:
+  id: "MachinePulseAI/karpo-decision-31B"
+  name: "karpo-decision-31B-blackwell"
+  display_name: "Karpo Decision 31B (Blackwell)"
+  served_model_name: "karpo-decision-31B-blackwell"
+  architecture: "karpo"
+  backbone: "gemma-4-31b"
+  # path auto-discovered from HuggingFace cache
+
+  features:
+    - "decision-making"
+    - "multimodal"
+    - "structured-output"
+    - "image-input"
+    - "long-context"  # Optimized for 16k-32k token contexts
+
+  question_types:
+    - "noul"
+    - "choice"
+    - "number"
+    - "text"
+
+# ============================================================================
+# REPLICA CONFIGURATION
+# ============================================================================
+replicas:
+  count: 1
+  base_port: 18441
+  gpu_groups: ["0"]
+  core_ranges: ["0-15"]
+
+# ============================================================================
+# CLUSTER SETTINGS
+# ============================================================================
+cluster:
+  gateway_port: 8888
+
+# ============================================================================
+# SERVING CONFIGURATION
+# ============================================================================
+serving:
+  backend: "karpo"
+  protocol: "http"
+  host: "127.0.0.1"
+  port: 18441
+
+  num_gpus: 1
+  gpu_memory_utilization: 0.95
+
+  # Blackwell-specific optimizations
+  optimization:
+    enable_fp8: false              # Standard precision for Triton
+    enable_graphs: false           # Incompatible with Triton attention
+    enable_triton_attention: true  # 2x speedup for long contexts
+    max_length: 131072            # Up to 131K tokens on 31B
+
+  karpo_settings:
+    launch_cmd: |
+      torchrun --standalone --nproc_per_node {num_gpus} \
+        -m karpo_decision.serve.server \
+        --checkpoint {model_path} \
+        --port {port} \
+        --host {host} \
+        --max-length {max_length} \
+        --triton-attention
+
+    endpoints:
+      decision: "/v1/systemone"
+      health: "/healthz"
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  max_model_len: 131072  # Extended context for Blackwell
+  default_max_tokens: 2048
+  max_output_tokens: 8192  # Larger outputs for complex multi-step decisions
+
+  temperature: 0.0
+  top_p: 1.0
+  top_k: -1
+
+  max_num_seqs: 16  # Reduced for long-context stability
+  max_num_batched_tokens: 65536
+
+# ============================================================================
+# ADAPTER ROUTING
+# ============================================================================
+model_rules:
+  - pattern: "karpo.*blackwell"
+    adapter: "karpo"
+
+# ============================================================================
+# ADAPTER CONFIGURATION
+# ============================================================================
+karpo_adapter:
+  default_max_tokens: 2048
+  enable_fp8: false
+  enable_graphs: false
+  enable_triton_attention: true
+  # checkpoint_path auto-discovered from HF cache
+
+  batch_size: 16
+  timeout_ms: 60000  # Longer timeout for extended contexts
+
+  max_images_per_request: 20
+  max_image_size_mb: 20
+
+  enable_cache: false
+
+# ============================================================================
+# SYSTEM SETTINGS
+# ============================================================================
+logging:
+  level: "INFO"
+  format: "json"
+
+monitoring:
+  enable_metrics: true
+  metrics_port: 9091
+  track_decisions: true
+  track_latency_percentiles: [50, 90, 95, 99]
+
+# ============================================================================
+# PERFORMANCE NOTES
+# ============================================================================
+# Expected latency (single request, 1 Blackwell GPU):
+# - Short context (1-4K): ~114ms (baseline)
+# - Medium context (8-16K): ~300ms (1.4x faster than standard)
+# - Long context (16-32K): ~460ms (2x faster than standard)
+#
+# Best for:
+# - Complex multi-step decisions with large context
+# - Document review decisions (contracts, policies)
+# - Multi-image decision scenarios
+#
+# Accuracy: 99.8% same answers vs standard mode

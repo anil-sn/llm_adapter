@@ -1,0 +1,47 @@
+# Inkling 2 Mini on 4 x NVIDIA L40S (48 GB), PCIe tensor parallelism.
+# Requires a vLLM build with Inkling2Loop and DSpark support. The 1M-token
+# limit includes both prompt and generated tokens; actual fit must be verified.
+inference_backend: "vllm"
+
+model:
+  id: "thinkingmachines/Inkling-2-Mini"
+  served_model_name: "inkling-2-mini"
+  tokenizer_mode: "auto"
+  trust_remote_code: false
+
+replicas:
+  count: 1
+  gpu_groups: ["0,1,2,3"]
+  core_ranges: ["0-111"]
+
+hardware:
+  dtype: "auto"
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.90
+  # Let vLLM select a compatible backend for the model's hybrid attention.
+  attention_backend: null
+  disable_custom_all_reduce: true
+  env_vars:
+    HF_HUB_OFFLINE: "1"
+    VLLM_LOGGING_LEVEL: "INFO"
+    VLLM_CONFIGURE_LOGGING: "1"
+
+inference:
+  max_model_len: 1048576
+  kv_cache_dtype: "fp8"
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  max_num_batched_tokens: 8192
+  max_num_seqs: 4
+  enable_thinking: true
+  reasoning_parser: "inkling"
+  enable_auto_tool_choice: true
+  tool_call_parser: "inkling"
+
+vllm:
+  # Use extra_args because the manager's speculative_decoding mapping drops
+  # draft_sample_method, which is part of the official DSpark recipe. This
+  # checkpoint requires exactly seven speculative tokens (block size minus 1).
+  extra_args:
+    - "--speculative-config"
+    - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'

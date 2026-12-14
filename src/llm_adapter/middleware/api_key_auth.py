@@ -181,7 +181,7 @@ import os
 from anthropic import Anthropic
 
 client = Anthropic(
-    base_url="http://10.172.249.149:8888",
+    base_url="http://localhost:8888",  # Use your gateway URL
     api_key="sk-your-key-here"  # Your assigned API key
 )
 """,

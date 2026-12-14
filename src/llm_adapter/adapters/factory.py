@@ -27,6 +27,8 @@ from .qwen_adapter import QwenAdapter
 from .mistral_adapter import MistralAdapter
 from .laguna_adapter import LagunaAdapter
 from .k2_horizon_adapter import K2HorizonAdapter
+from .gguf_adapter import GGUFAdapter
+from .karpo_adapter import KarpoAdapter
 
 from llm_adapter.utils.config_loader import load_config, ConfigError
 
@@ -40,6 +42,10 @@ try:
     RULES = config.get("model_rules", [])
     MAX_CONTEXT = config.get("inference", {}).get("max_model_len", 900000)
 
+    # Global inference defaults (fallback for all adapters)
+    INFERENCE_DEFAULT_MAX_TOKENS = config.get("inference", {}).get("default_max_tokens", 32768)
+    INFERENCE_MAX_OUTPUT_TOKENS = config.get("inference", {}).get("max_output_tokens", 32768)
+
     # Extract adapter-specific settings
     QWEN_ADAPTER_CONFIG = config.get("qwen_adapter", {})
     NEMOTRON_ADAPTER_CONFIG = config.get("nemotron_adapter", {})
@@ -48,15 +54,20 @@ try:
     MISTRAL_ADAPTER_CONFIG = config.get("mistral_adapter", {})
     LAGUNA_ADAPTER_CONFIG = config.get("laguna_adapter", {})
     FALCON_MAMBA_ADAPTER_CONFIG = config.get("falcon_mamba_adapter", {})
+    GGUF_ADAPTER_CONFIG = config.get("gguf_adapter", {})
+    KARPO_ADAPTER_CONFIG = config.get("karpo_adapter", {})
 
     logger.info(f"Adapter factory initialized with {len(RULES)} routing rules")
     logger.info(f"Max context: {MAX_CONTEXT:,} tokens")
+    logger.info(f"Default max tokens: {INFERENCE_DEFAULT_MAX_TOKENS:,}")
 
 except ConfigError as e:
     logger.error(f"Failed to load config: {e}")
     # Fallback to defaults
     RULES = []
     MAX_CONTEXT = 32768
+    INFERENCE_DEFAULT_MAX_TOKENS = 32768
+    INFERENCE_MAX_OUTPUT_TOKENS = 32768
     QWEN_ADAPTER_CONFIG = {}
     NEMOTRON_ADAPTER_CONFIG = {}
     CLAUDE_ADAPTER_CONFIG = {}
@@ -64,6 +75,8 @@ except ConfigError as e:
     MISTRAL_ADAPTER_CONFIG = {}
     LAGUNA_ADAPTER_CONFIG = {}
     FALCON_MAMBA_ADAPTER_CONFIG = {}
+    GGUF_ADAPTER_CONFIG = {}
+    KARPO_ADAPTER_CONFIG = {}
     logger.warning("Using default adapter configuration")
 
 
@@ -112,8 +125,9 @@ def get_adapter(
     elif selected_type == "qwen":
         # Extract Qwen-specific settings
         sampling_profiles = QWEN_ADAPTER_CONFIG.get("sampling_profiles")
-        default_max_tokens = QWEN_ADAPTER_CONFIG.get("default_max_tokens", 32768)
-        max_output_tokens = QWEN_ADAPTER_CONFIG.get("max_output_tokens", 81920)
+        # Use adapter-specific config, falling back to inference defaults
+        default_max_tokens = QWEN_ADAPTER_CONFIG.get("default_max_tokens", INFERENCE_DEFAULT_MAX_TOKENS)
+        max_output_tokens = QWEN_ADAPTER_CONFIG.get("max_output_tokens", INFERENCE_MAX_OUTPUT_TOKENS)
 
         adapter = QwenAdapter(
             max_context=MAX_CONTEXT,
@@ -176,6 +190,41 @@ def get_adapter(
             default_reasoning_effort=config.get("inference", {}).get("default_chat_template_kwargs", {}).get("reasoning_effort", "low"),
         )
 
+    elif selected_type == "gguf":
+        default_max_tokens = GGUF_ADAPTER_CONFIG.get("default_max_tokens", 2048)
+        max_output_tokens = GGUF_ADAPTER_CONFIG.get("max_output_tokens", 4096)
+        n_ctx = GGUF_ADAPTER_CONFIG.get("n_ctx", MAX_CONTEXT)
+        n_gpu_layers = GGUF_ADAPTER_CONFIG.get("n_gpu_layers", -1)
+        n_threads = GGUF_ADAPTER_CONFIG.get("n_threads")
+        rope_freq_base = GGUF_ADAPTER_CONFIG.get("rope_freq_base")
+        rope_freq_scale = GGUF_ADAPTER_CONFIG.get("rope_freq_scale")
+
+        adapter = GGUFAdapter(
+            max_context=MAX_CONTEXT,
+            default_max_tokens=default_max_tokens,
+            n_ctx=n_ctx,
+            n_gpu_layers=n_gpu_layers,
+            n_threads=n_threads,
+            rope_freq_base=rope_freq_base,
+            rope_freq_scale=rope_freq_scale
+        )
+
+    elif selected_type == "karpo":
+        default_max_tokens = KARPO_ADAPTER_CONFIG.get("default_max_tokens", 2048)
+        enable_fp8 = KARPO_ADAPTER_CONFIG.get("enable_fp8", False)
+        enable_graphs = KARPO_ADAPTER_CONFIG.get("enable_graphs", False)
+        enable_triton_attention = KARPO_ADAPTER_CONFIG.get("enable_triton_attention", False)
+        checkpoint_path = KARPO_ADAPTER_CONFIG.get("checkpoint_path")
+
+        adapter = KarpoAdapter(
+            max_context=MAX_CONTEXT,
+            default_max_tokens=default_max_tokens,
+            enable_fp8=enable_fp8,
+            enable_graphs=enable_graphs,
+            enable_triton_attention=enable_triton_attention,
+            checkpoint_path=checkpoint_path
+        )
+
     else:  # openai or unknown
         adapter = K2HorizonAdapter(
             max_context=MAX_CONTEXT,
@@ -198,7 +247,7 @@ def reload_config() -> None:
         ConfigError: If config reload fails
     """
     global config, RULES, MAX_CONTEXT
-    global QWEN_ADAPTER_CONFIG, NEMOTRON_ADAPTER_CONFIG, CLAUDE_ADAPTER_CONFIG, GEMMA_ADAPTER_CONFIG, MISTRAL_ADAPTER_CONFIG, LAGUNA_ADAPTER_CONFIG, FALCON_MAMBA_ADAPTER_CONFIG
+    global QWEN_ADAPTER_CONFIG, NEMOTRON_ADAPTER_CONFIG, CLAUDE_ADAPTER_CONFIG, GEMMA_ADAPTER_CONFIG, MISTRAL_ADAPTER_CONFIG, LAGUNA_ADAPTER_CONFIG, FALCON_MAMBA_ADAPTER_CONFIG, GGUF_ADAPTER_CONFIG, KARPO_ADAPTER_CONFIG
 
     logger.info("Reloading adapter factory configuration...")
 
@@ -214,6 +263,8 @@ def reload_config() -> None:
         MISTRAL_ADAPTER_CONFIG = config.get("mistral_adapter", {})
         LAGUNA_ADAPTER_CONFIG = config.get("laguna_adapter", {})
         FALCON_MAMBA_ADAPTER_CONFIG = config.get("falcon_mamba_adapter", {})
+        GGUF_ADAPTER_CONFIG = config.get("gguf_adapter", {})
+        KARPO_ADAPTER_CONFIG = config.get("karpo_adapter", {})
 
         logger.info(f"Configuration reloaded: {len(RULES)} rules, {MAX_CONTEXT:,} max context")
 

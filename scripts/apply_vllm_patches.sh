@@ -8,6 +8,8 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
+BACKUP_DIR="archive/patches"
+mkdir -p "$BACKUP_DIR"
 
 VLLM_MARLIN_FILE=".venv/lib/python3.12/site-packages/vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py"
 PATCH_MARKER="# PATCH APPLIED: Marlin FP4 padding fix"
@@ -27,7 +29,7 @@ elif grep -q "$PATCH_MARKER" "$VLLM_MARLIN_FILE"; then
     echo "[Patch] Marlin FP4 padding already applied. Skipping."
 else
     echo "[Patch] Backing up original file..."
-    cp "$VLLM_MARLIN_FILE" "patches/marlin_utils_fp4.py.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$VLLM_MARLIN_FILE" "$BACKUP_DIR/marlin_utils_fp4.py.backup.$(date +%Y%m%d_%H%M%S)"
 
     echo "[Patch] Applying Marlin FP4 padding fix..."
 
@@ -171,7 +173,7 @@ print("[Patch] Successfully applied Marlin FP4 padding fix")
 EOF
 
     echo "[Patch] Patch applied successfully!"
-    echo "[Patch] Backup saved in patches/marlin_utils_fp4.py.backup.*"
+    echo "[Patch] Backup saved in $BACKUP_DIR/marlin_utils_fp4.py.backup.*"
 fi
 
 # -----------------------------------------------------------------------------
@@ -186,7 +188,7 @@ QWEN_PATCH_MARKER="# PATCH APPLIED: Qwen num_experts_per_layer fix"
 # Check if QWEN3_NEXT_FILE is already patched
 if ! grep -q "$QWEN_PATCH_MARKER" "$QWEN3_NEXT_FILE"; then
     echo "[Patch] Applying Qwen3_Next num_experts_per_layer fix..."
-    cp "$QWEN3_NEXT_FILE" "patches/qwen3_next.py.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$QWEN3_NEXT_FILE" "$BACKUP_DIR/qwen3_next.py.backup.$(date +%Y%m%d_%H%M%S)"
     python3 -c '
 file_path = "'"$QWEN3_NEXT_FILE"'"
 with open(file_path, "r") as f:
@@ -220,7 +222,7 @@ fi
 # Check if QWEN3_5_FILE is already patched
 if ! grep -q "$QWEN_PATCH_MARKER" "$QWEN3_5_FILE"; then
     echo "[Patch] Applying Qwen3_5 num_experts_per_layer load_weights fix..."
-    cp "$QWEN3_5_FILE" "patches/qwen3_5.py.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$QWEN3_5_FILE" "$BACKUP_DIR/qwen3_5.py.backup.$(date +%Y%m%d_%H%M%S)"
     python3 -c '
 file_path = "'"$QWEN3_5_FILE"'"
 with open(file_path, "r") as f:

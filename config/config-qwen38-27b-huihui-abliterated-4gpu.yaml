@@ -1,0 +1,51 @@
+inference_backend: "vllm"
+
+# Huihui Qwen3.8-27B BF16 across four RTX 6000 Ada GPUs.
+# 128K context, within the checkpoint's native 262K limit.
+model:
+  id: "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+  served_model_name: "abliterated"
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+  chat_template: "config/qwen_fixed.jinja"
+
+replicas:
+  count: 1
+  gpu_groups: ["0,1,2,3"]
+  core_ranges: ["0-111"]
+
+hardware:
+  dtype: "bfloat16"
+  tensor_parallel_size: 4
+  gpu_memory_utilization: 0.90
+  attention_backend: "FLASHINFER"
+
+inference:
+  max_model_len: 131072
+  enable_prefix_caching: true
+  enable_chunked_prefill: true
+  # Throughput-oriented starting point; reduce if startup or prefill OOMs.
+  max_num_batched_tokens: 16384
+  max_num_seqs: 16
+  # Use the checkpoint's built-in multi-token prediction head.
+  speculative_decoding:
+    method: "mtp"
+    num_speculative_tokens: 3
+  enable_thinking: true
+  reasoning_parser: "qwen3"
+  tool_call_parser: "qwen3_coder"
+  enable_auto_tool_choice: true
+
+# Keep a practical default output budget for interactive clients.
+qwen_adapter:
+  default_max_tokens: 8192
+  max_output_tokens: 32768
+
+vllm:
+  env:
+    FLASHINFER_DISABLE_VERSION_CHECK: "1"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+    NCCL_P2P_DISABLE: "1"
+    NCCL_PROTO: "simple"
+    NCCL_IB_DISABLE: "1"
+    NCCL_DEBUG: "WARN"

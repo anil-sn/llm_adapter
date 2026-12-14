@@ -1,0 +1,128 @@
+# d1-Omni-2B - Liquid AI decision model (text / image / video / audio)
+# Single forward pass, no token generation. Exposed via the same
+# /v1/systemone replica protocol as Karpo, so the gateway's /v1/decisions
+# route and /healthz probing work unchanged.
+#
+# Served by src/llm_adapter/decision/server.py (one replica per GPU, micro-batched),
+# launched/stopped/monitored by llm_manager (start | stop | status | download).
+#
+# PARALLELISM: data parallel, 4 replicas (1 per GPU, ports 18450-18453); gateway round-robins.
+# Tensor parallel is NOT supported by d1's model code (only lm_head has a _tp_plan; fused
+# projections + custom attention/conv kernels) and would be slower on PCIe-only L40S.
+#
+# DEPLOYMENT:
+#   LLM_CONFIG=config/config-d1-omni-2b.yaml uv run python scripts/setup/llm_manager.py start
+
+inference_backend: "decision"
+
+model:
+  id: "LiquidAI/d1-Omni-2B"
+  name: "d1-omni-2b"
+  display_name: "d1-Omni-2B (Liquid AI Decision)"
+  served_model_name: "d1-omni-2b"
+  architecture: "d1"
+  backbone: "lfm3-omni-2b"
+  trust_remote_code: true   # custom model code (D1Model)
+
+  features:
+    - "decision-making"
+    - "multimodal"
+    - "audio-input"
+    - "image-input"
+    - "video-input"
+    - "structured-output"
+    - "edge-deployment"
+
+  question_types:
+    - "noul"
+    - "choice"
+    - "number"
+    - "text"
+    - "date"
+    - "box"
+    - "boxes"
+
+replicas:
+  count: 8
+  base_port: 18450
+  gpu_groups: ["0", "0", "1", "1", "2", "2", "3", "3"]   # 2 replicas/GPU: each replica is CPU-bound on Python launch overhead
+  core_ranges: ["0-30:4", "2-30:4", "32-62:4", "34-62:4", "1-31:4", "3-31:4", "33-63:4", "35-63:4"]
+
+cluster:
+  gateway_port: 8888
+  gateway_workers: 8   # gateway proxy is CPU-bound (~1.3 ms/request/process)
+
+serving:
+  backend: "decision"
+  protocol: "http"
+  host: "127.0.0.1"
+  port: 18450
+
+  num_gpus: 1                   # per replica
+  gpu_memory_utilization: 0.30  # ~5GB weights + activations
+
+  optimization:
+    enable_fp8: false           # bf16; card documents no quantized variant
+    enable_graphs: false
+    enable_triton_attention: false
+    max_length: 131072          # 128K context
+
+  karpo_settings:
+    endpoints:
+      decision: "/v1/systemone"
+      health: "/healthz"
+
+inference:
+  max_model_len: 131072
+  default_max_tokens: 1      # no generation; answers read from one forward pass
+  max_output_tokens: 1
+  max_num_seqs: 128
+  max_num_batched_tokens: 131072
+
+model_rules:
+  - pattern: "d1-omni"
+    adapter: "karpo"
+
+karpo_adapter:
+  default_max_tokens: 1
+  enable_fp8: false
+  enable_graphs: false
+  enable_triton_attention: false
+  # checkpoint_path auto-discovered from HF cache
+
+  batch_size: 64
+  timeout_ms: 15000
+
+  max_images_per_request: 5
+  max_image_size_mb: 5
+  # Audio: 16-bit PCM WAV, resampled to 16 kHz by the model
+  max_audio_clips_per_request: 4
+  max_audio_seconds: 60       # long spoken passages degrade accuracy
+
+  enable_cache: true
+  cache_ttl_seconds: 1800
+
+logging:
+  level: "INFO"
+  format: "json"
+
+monitoring:
+  enable_metrics: true
+  metrics_port: 9094
+  track_decisions: true
+  track_latency_percentiles: [50, 90, 95, 99]
+
+# Expected latency (per decision, vendor card): 5.8 ms H100 text/image,
+# 12.4 ms with a 10 s audio clip.
+# Use LiquidAI/d1-2B instead when no audio is needed (better calibrated).
+# License: LFM Open License v1.0.
+
+# Replica server tuning (src/llm_adapter/decision/server.py)
+decision_server:
+  dtype: "bfloat16"
+  compile: true          # torch.compile: ~+25% fleet decisions/s (1860 -> 2330); adds ~2 min to startup
+  max_batch_size: 64     # requests merged into one forward pass
+  batch_wait_ms: 2       # max wait to fill a batch
+  max_queue: 1024        # 429 beyond this per replica
+  max_media_mb: 25
+  max_media_items: 8

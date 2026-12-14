@@ -8,6 +8,10 @@
 # Evaluation order: top to bottom (first match wins)
 
 model_rules:
+  # Karpo Decision requests → KarpoAdapter (structured decision-making)
+  - pattern: "karpo"
+    adapter: "karpo"
+
   # Gemma requests → GemmaAdapter (MUST come before claude!)
   - pattern: "gemma"
     adapter: "gemma"
@@ -15,6 +19,12 @@ model_rules:
   # Claude-style requests → ClaudeAdapter
   - pattern: "claude"
     adapter: "claude"
+
+  # Flash Next is Qwen-based but deliberately exposed under an abstract name.
+  # Route that public alias through QwenAdapter so image content and thinking
+  # controls use the Qwen chat-template contract.
+  - pattern: "flash-next"
+    adapter: "qwen"
 
   # Qwen, Reasoner and Oracle requests → QwenAdapter (handles thinking and reasoning logs)
   - pattern: "qwen|reasoner|oracle"
@@ -120,6 +130,22 @@ nemotron_adapter: {}  # Empty for now - add Nemotron-specific settings if needed
 falcon_mamba_adapter:
   max_context: 8192
   default_max_tokens: 2048
+
+# Karpo Adapter Settings
+karpo_adapter:
+  default_max_tokens: 2048  # Decision responses are typically concise
+  enable_fp8: true          # Enable FP8 for 20-30% speedup
+  enable_graphs: true       # Enable CUDA graphs for 30-40% speedup
+  enable_triton_attention: false  # Blackwell-only, incompatible with graphs
+  # checkpoint_path auto-discovered from HF cache (don't set here)
+
+  # Performance tuning
+  batch_size: 32           # Requests per batch
+  timeout_ms: 30000        # 30s timeout for complex decisions
+
+  # Image processing
+  max_images_per_request: 10
+  max_image_size_mb: 10
 
 # OpenAI Adapter Settings (fallback)
 openai_adapter: {}  # Empty for now - add OpenAI-specific settings if needed

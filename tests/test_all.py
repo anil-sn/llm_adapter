@@ -46,6 +46,7 @@ import json
 import requests
 import time
 import os
+import socket
 import logging
 import random
 import string
@@ -56,12 +57,23 @@ from functools import wraps
 # Add src to path for unit tests
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+
+def get_local_ip() -> str:
+    """Get the local system's primary IP address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
 # ============================================================================
 # CONFIGURATION (Environment-based)
 # ============================================================================
 
-GATEWAY_URL = "http://10.172.249.149:8888"
-API_KEY = "EDGE-AI-ADMIN"
+GATEWAY_URL = f"http://{get_local_ip()}:8888"
+API_KEY = "sk-admin"
 TEST_MODEL = os.getenv("TEST_MODEL", "Coder")
 
 # Auth headers for all POST requests

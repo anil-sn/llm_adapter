@@ -24,7 +24,7 @@ def test_security_user_isolation():
 ```
 
 ### Why Critical:
-- Current tests only use `EDGE-AI-ADMIN` key (always valid)
+- Current tests only use `sk-admin` key (always valid)
 - No verification that auth failures return proper error codes
 - No testing of rate limiting or abuse prevention
 

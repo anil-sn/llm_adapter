@@ -1,0 +1,31 @@
+# Fleet Configuration: Embedding + Reranking Service
+# Runs both Nemotron-3-Embed-8B (4 replicas) and BGE-Reranker-v2-M3 (1 replica)
+#
+# GPU Allocation:
+#   GPU 0: Nemotron-Embed replica 0 (port 8000)
+#   GPU 1: Nemotron-Embed replica 1 (port 8001) + BGE-Reranker (port 8100)
+#   GPU 2: Nemotron-Embed replica 2 (port 8002)
+#   GPU 3: Nemotron-Embed replica 3 (port 8003)
+#
+# Gateway: Port 8888 (embeddings + reranking)
+#
+# Usage:
+#   # Start embedding service (4 GPUs)
+#   LLM_CONFIG=config/config-nemotron-embed-8b.yaml uv run python scripts/setup/llm_manager.py start
+#
+#   # Start reranker service (GPU 1, runs alongside embedding replica 1)
+#   LLM_CONFIG=config/config-bge-reranker-v2-m3.yaml uv run python scripts/setup/llm_manager.py start
+#
+# GPU 1 shared memory layout (48GB total):
+#   - Nemotron-Embed: ~16GB (bfloat16, 8B params, 90% utilization)
+#   - BGE-Reranker: ~2GB (float16, ~500M params, 85% utilization)
+#   - Remaining: ~30GB available for both services
+#
+# Endpoints:
+#   POST http://localhost:8888/v1/embeddings
+#     {"input": ["text1", "text2"], "input_type": "query"}
+#
+#   POST http://localhost:8888/v1/rerank
+#     {"query": "search query", "documents": ["doc1", "doc2"], "top_n": 5}
+
+# This is a documentation file - use the individual configs above

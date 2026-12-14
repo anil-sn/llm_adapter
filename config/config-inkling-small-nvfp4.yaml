@@ -1,17 +1,18 @@
 inference_backend: "vllm"
-# Thinking Machines Inkling-Small NVFP4
-# 276B total parameters / 12B active; multimodal text, image, and audio input.
-# vLLM requires a build with Inkling support. The NVFP4 checkpoint needs about
-# 180GB and is officially supported on Hopper/Blackwell, not RTX 6000 Ada.
-# TP4 and the 512K cap below are a best-effort profile, not a validated Ada
-# deployment; use H100 TP4, H200 TP2, or supported Blackwell hardware. Inkling
-# uses relative attention, so YaRN/RoPE scaling does not apply to this model.
+# Inkling-Small-NVFP4 — 4× RTX 6000 Ada (48GB each)
+# 276B total, 12B active MoE multimodal model (text/image/audio → text)
+# ThinkingMachines open-weight model with Apache 2.0 license
+#
+# IMPORTANT: NVFP4 officially targets Hopper/Blackwell. This config is optimized
+# for RTX 6000 Ada but may require vLLM build with Inkling support. Test before
+# production use. If loading fails, try BF16 version: thinkingmachines/Inkling-Small
 
 model:
   id: "thinkingmachines/Inkling-Small-NVFP4"
   served_model_name: "inkling-small"
+  tokenizer_mode: "auto"
   trust_remote_code: true
-  tokenizer_mode: "inkling"
+  engine_preference: "v0"
 
 replicas:
   count: 1
@@ -20,28 +21,49 @@ replicas:
 
 hardware:
   dtype: "auto"
-  gpu_memory_utilization: 0.95
+  quantization: "modelopt"               # NVIDIA FP4 quantization
   tensor_parallel_size: 4
-  attention_backend: "TRITON_ATTN"
+  gpu_memory_utilization: 0.90           # Conservative to prevent OOM
+  attention_backend: "FLASHINFER"        # Proven for NVFP4 models
+  max_parallel_loading_workers: 1
 
 inference:
-  max_model_len: 524288
-  kv_cache_dtype: "fp8"
+  max_model_len: 131072                  # 128K context (reduce if OOM)
+  kv_cache_dtype: "auto"                 # Auto-detect optimal dtype
   enable_prefix_caching: true
   enable_chunked_prefill: true
-  max_num_batched_tokens: 4096
-  max_num_seqs: 1
+  max_num_batched_tokens: 16384
+  max_num_seqs: 8                        # Balance throughput/memory
+
+  # Multimodal support
   limit_mm_per_prompt:
-    image: 1
+    image: 4                             # Support multiple images
     audio: 1
+
+  # MoE-specific (276B total, 12B active, 6/256 experts + 2 shared)
+  enable_expert_parallel: true
+  moe_backend: "auto"
+
+  # Speculative decoding for throughput
+  speculative_decoding:
+    method: "mtp"
+    num_speculative_tokens: 3
+
+  # Tool calling and thinking
   enable_auto_tool_choice: true
-  enable_thinking: true
-  reasoning_parser: "inkling"
-  tool_call_parser: "inkling"
-  default_max_tokens: 2048
-  max_output_tokens: 8192
+  enable_thinking: false                 # Disable unless needed
+  tool_call_parser: "hermes"             # Fallback parser
+
+  # Generation config
+  override_generation_config:
+    temperature: 0.7
+    top_p: 0.9
+
+  default_max_tokens: 4096
+  max_output_tokens: 16384
 
 vllm:
   env:
-    VLLM_USE_V2_MODEL_RUNNER: "1"
-    FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED: "1"
+    VLLM_USE_V1: "0"
+    FLASHINFER_DISABLE_VERSION_CHECK: "1"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

@@ -1,0 +1,23 @@
+[
+  {
+    "id": 1,
+    "name": "Basic Math",
+    "category": "math",
+    "context": "What is 5 + 3?",
+    "questions": [
+      {"name": "answer", "type": "predicate", "predicate": "Is the answer 8?"}
+    ],
+    "expected": "YES"
+  },
+  {
+    "id": 2,
+    "name": "ONT Critical Fault",
+    "category": "network",
+    "context": "ONT XYZ-789: optical power -30 dBm, packet loss 25%",
+    "questions": [
+      {"name": "critical", "type": "predicate", "predicate": "Is this a critical fault?"},
+      {"name": "severity", "type": "choice", "question": "Severity level?",
+       "choices": [{"value": "normal"}, {"value": "warning"}, {"value": "critical"}]}
+    ]
+  }
+]

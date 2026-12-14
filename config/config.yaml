@@ -56,8 +56,6 @@ hardware:
     PYTORCH_CUDA_ALLOC_CONF: "backend:native"
     OMP_NUM_THREADS: "1"
     VLLM_WORKER_MULTIPROC_METHOD: "spawn"
-    VLLM_ATTENTION_BACKEND: "TRITON_ATTN"  # Safer default - supports fp8 kv_cache
-    VLLM_USE_V1: "0"                       # Disable V1 engine (uses FlashInfer)
 
 # ============================================================================
 # INFERENCE SETTINGS (Defaults - can be overridden per model)

@@ -2,13 +2,24 @@ import requests
 import json
 import sys
 import os
+import socket
 import time
 import re
 from urllib.parse import urlparse
 
 # Fallback credential for the Edge AI gateway benchmark. Environment-provided
 # credentials still take precedence for other deployments.
-DEFAULT_AUTH_TOKEN = "EDGE-AI-ADMIN"
+DEFAULT_AUTH_TOKEN = "sk-admin"
+
+
+def get_local_ip() -> str:
+    """Get the local system's primary IP address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
 
 # ANSI color codes for better terminal rendering
 class Colors:
@@ -97,7 +108,7 @@ def extract_json_robust(text):
 def fleet_smoke_test():
     """Verify every model exposed by an OpenAI-compatible fleet gateway.
 
-    Run with ``AUTH_TOKEN=... python verify_llm.py --fleet-smoke``. The test
+    Run with ``AUTH_TOKEN=... python scripts/testing/verify_llm.py --fleet-smoke``. The test
     bounds generation to 32 tokens so it is safe to use as a readiness check.
     """
     base_url = os.getenv("LLM_BASE_URL", "http://127.0.0.1:8888").rstrip("/")
@@ -262,7 +273,7 @@ def test_openai_compatibility(base_url, api_key, headers):
         return False
 
 def test_connectivity():
-    base_url = os.getenv("LLM_BASE_URL", "http://10.172.249.149:8888").rstrip('/')
+    base_url = os.getenv("LLM_BASE_URL", f"http://{get_local_ip()}:8888").rstrip('/')
     api_key = os.getenv("LLM_API_KEY") or os.getenv("AUTH_TOKEN") or DEFAULT_AUTH_TOKEN
 
     headers = {

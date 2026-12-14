@@ -26,13 +26,26 @@ import json
 import os
 import time
 import sys
+import socket
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import statistics
 from datetime import datetime
 
-DEFAULT_BASE_URL = "http://10.172.249.149:8888"
-DEFAULT_AUTH_TOKEN = "EDGE-AI-ADMIN"
+
+def get_local_ip() -> str:
+    """Get the local system's primary IP address."""
+    try:
+        # Connect to a public DNS to determine local IP
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
+DEFAULT_BASE_URL = f"http://{get_local_ip()}:8888"
+DEFAULT_AUTH_TOKEN = "sk-admin"
 
 try:
     import httpx
@@ -54,7 +67,7 @@ class ModelDiscovery:
         Discover models from /v1/models endpoint.
 
         Args:
-            base_url: Base URL (e.g., http://10.172.249.149:8888)
+            base_url: Base URL (e.g., http://localhost:8888)
             timeout: Request timeout in seconds
 
         Returns:
@@ -604,23 +617,26 @@ async def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Auto-discover and benchmark all models
-  ./benchmark_vllm.py --url http://10.172.249.149:8888
+  # Auto-discover and benchmark all models (uses local system IP)
+  ./benchmark_vllm.py
 
   # Benchmark specific model
-  ./benchmark_vllm.py --url http://10.172.249.149:8888 --model qwen-3.6
+  ./benchmark_vllm.py --model qwen-3.6
 
   # Quick throughput test
-  ./benchmark_vllm.py --mode throughput --url http://10.172.249.149:8888
+  ./benchmark_vllm.py --mode throughput
 
   # MTP comparison (for Qwen/Gemma models)
-  ./benchmark_vllm.py --mode mtp --url http://10.172.249.149:8888 --model qwen-3.6
+  ./benchmark_vllm.py --mode mtp --model qwen-3.6
 
   # Full suite
-  ./benchmark_vllm.py --mode all --url http://10.172.249.149:8888
+  ./benchmark_vllm.py --mode all
 
   # Concurrent load test
   ./benchmark_vllm.py --mode concurrent --concurrent 1 2 4 8
+
+  # Use specific URL
+  ./benchmark_vllm.py --url http://localhost:8888
         """
     )
 

@@ -9,7 +9,17 @@ Version: 2.0
 
 import os
 import sys
+
+# Always run inside the project venv so `python3 scripts/setup/llm_manager.py ...`
+# behaves the same as `uv run python ...` (subprocesses inherit sys.executable).
+_VENV_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".venv", "bin", "python")
+if (os.path.exists(_VENV_PY) and not os.environ.get("LLM_MANAGER_REEXEC")
+        and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(_VENV_PY, "..", ".."))):
+    os.environ["LLM_MANAGER_REEXEC"] = "1"
+    os.execv(_VENV_PY, [_VENV_PY, os.path.abspath(__file__), *sys.argv[1:]])
+
 import signal
+import socket
 import subprocess
 import time
 import argparse
@@ -35,8 +45,19 @@ except ImportError as e:
     print(f"Ensure you're running from project root: {PROJECT_ROOT}", file=sys.stderr)
     sys.exit(1)
 
+
+def get_local_ip() -> str:
+    """Get the local system's primary IP address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
 BASE_DIR = PROJECT_ROOT  # For backward compatibility
-DEFAULT_BENCHMARK_URL = "http://10.172.249.149:8888"
+DEFAULT_BENCHMARK_URL = f"http://{get_local_ip()}:8888"
 
 
 def get_config():
@@ -122,7 +143,7 @@ def get_model_suffix():
         return ""
 
 def get_pid_file(name):
-    if name.startswith(("vllm_replica", "sglang_omni_replica")):
+    if name.startswith(("vllm_replica", "sglang_omni_replica", "llama_cpp_replica", "embedder_replica", "reranker_replica", "decision_replica")):
         if suffix := get_model_suffix():
             return BASE_DIR / f".{name}_{suffix}.pid"
     return BASE_DIR / f".{name}.pid"
@@ -130,7 +151,7 @@ def get_pid_file(name):
 def get_log_file(name):
     log_dir = BASE_DIR / "logs"
     log_dir.mkdir(exist_ok=True)
-    if name.startswith(("vllm_replica", "sglang_omni_replica")):
+    if name.startswith(("vllm_replica", "sglang_omni_replica", "llama_cpp_replica", "embedder_replica", "reranker_replica", "decision_replica")):
         if suffix := get_model_suffix():
             return log_dir / f"{name}_{suffix}.log"
     return log_dir / f"{name}.log"
@@ -145,6 +166,93 @@ def is_running(name):
         except (OSError, ValueError):
             pid_file.unlink()
     return None
+
+
+def start_embedder(config: dict) -> None:
+    """Launch the standalone embedder service for a text embedding model."""
+    if "model" not in config or not config.get("model", {}).get("id"):
+        raise ValueError("embedder requires model.id in the selected config")
+
+    replicas = config["replicas"]
+    for index in range(replicas.get("count", 1)):
+        name = f"embedder_replica_{index}"
+        port = replicas["base_port"] + index
+        env = os.environ.copy()
+
+        if "gpu_groups" in replicas:
+            env["CUDA_VISIBLE_DEVICES"] = replicas["gpu_groups"][index]
+        env.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
+        env["EMBEDDER_PORT"] = str(port)
+
+        venv_bin = str(BASE_DIR / ".venv" / "bin")
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+        env.setdefault("PYTHONWARNINGS", "ignore:resource_tracker:UserWarning")
+
+        server_path = BASE_DIR / "src" / "llm_adapter" / "embedder" / "server.py"
+        if not server_path.exists():
+            raise FileNotFoundError(f"Embedder server not found at {server_path}")
+
+        print(f"Launching embedder replica {index} | GPUs {env['CUDA_VISIBLE_DEVICES']} | Port {port}")
+        with open(get_log_file(name), "w") as log:
+            process = subprocess.Popen(
+                [str(BASE_DIR / ".venv" / "bin" / "python"), "-u", str(server_path)],
+                env=env,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+        get_pid_file(name).write_text(str(process.pid))
+
+    if os.environ.get("LLM_MANAGER_SKIP_GATEWAY") == "1":
+        print("[Start] Embedder launched; gateway start deferred to fleet manager.")
+        return
+
+    start_gateway()
+    print("\n[Start] Embedder and gateway started.")
+
+
+def start_reranker(config: dict) -> None:
+    """Launch the standalone reranker service for semantic reranking models."""
+    if "model" not in config or not config.get("model", {}).get("id"):
+        raise ValueError("reranker requires model.id in the selected config")
+
+    replicas = config["replicas"]
+    for index in range(replicas.get("count", 1)):
+        name = f"reranker_replica_{index}"
+        port = replicas["base_port"] + index
+        env = os.environ.copy()
+
+        if "gpu_groups" in replicas:
+            env["CUDA_VISIBLE_DEVICES"] = replicas["gpu_groups"][index]
+        env.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
+        env["RERANKER_PORT"] = str(port)
+
+        venv_bin = str(BASE_DIR / ".venv" / "bin")
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+        env.setdefault("PYTHONWARNINGS", "ignore:resource_tracker:UserWarning")
+
+        server_path = BASE_DIR / "src" / "llm_adapter" / "reranker" / "server.py"
+        if not server_path.exists():
+            raise FileNotFoundError(f"Reranker server not found at {server_path}")
+
+        print(f"Launching reranker replica {index} | GPUs {env['CUDA_VISIBLE_DEVICES']} | Port {port}")
+        with open(get_log_file(name), "w") as log:
+            process = subprocess.Popen(
+                [str(BASE_DIR / ".venv" / "bin" / "python"), "-u", str(server_path)],
+                env=env,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+        get_pid_file(name).write_text(str(process.pid))
+
+    if os.environ.get("LLM_MANAGER_SKIP_GATEWAY") == "1":
+        print("[Start] Reranker launched; gateway start deferred to fleet manager.")
+        return
+
+    start_gateway()
+    print("\n[Start] Reranker and gateway started.")
+
 
 def graceful_kill_pids(pids, label):
     """Gracefully terminate a list of PIDs with SIGTERM, falling back to SIGKILL if necessary."""
@@ -289,6 +397,45 @@ def aggressive_cleanup():
 
     print(f"[Cleanup] Cleaning up {backend} processes for model: {served_name} ({model_id or 'all'})...")
 
+    if backend == "llama_cpp":
+        pids = []
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            name = f"llama_cpp_replica_{i}"
+            if pid := is_running(name):
+                pids.append(pid)
+
+        # Also find llama.cpp server processes
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", r"llama_cpp\.server|llama-server"], capture_output=True, text=True
+            )
+            if result.returncode == 0:
+                for pid_text in result.stdout.splitlines():
+                    if not pid_text.strip():
+                        continue
+                    pid = int(pid_text)
+                    if pid == os.getpid() or pid in pids:
+                        continue
+                    # llama.cpp processes match by model file path in cmdline
+                    try:
+                        cmdline = Path(f"/proc/{pid}/cmdline").read_text().replace("\x00", " ")
+                    except OSError:
+                        continue
+                    # Check if model filename is in cmdline
+                    filename = config.get("model", {}).get("filename", "")
+                    if filename and filename in cmdline:
+                        pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+
+        if pids:
+            graceful_kill_pids(pids, "llama.cpp")
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            get_pid_file(f"llama_cpp_replica_{i}").unlink(missing_ok=True)
+        if not pids:
+            print("[Cleanup] No active llama.cpp process found for this model.")
+        return
+
     if backend == "sglang_omni":
         pids = []
         for i in range(config.get("replicas", {}).get("count", 1)):
@@ -324,10 +471,172 @@ def aggressive_cleanup():
         if not pids:
             print("[Cleanup] No active SGLang-Omni process found for this model.")
         return
-    
+
+    if backend == "embedder":
+        pids = []
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            name = f"embedder_replica_{i}"
+            if pid := is_running(name):
+                pids.append(pid)
+
+        # The pid file can go stale (point to a dead process) while the real
+        # embedder server keeps running. Match by cmdline so we never leave a
+        # lingering server that still holds its gateway port.
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", r"embedder/server\.py"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                for pid_text in result.stdout.splitlines():
+                    pid_text = pid_text.strip()
+                    if not pid_text:
+                        continue
+                    pid = int(pid_text)
+                    if pid == os.getpid() or pid in pids:
+                        continue
+                    try:
+                        cmdline = Path(f"/proc/{pid}/cmdline").read_text(
+                            errors="ignore"
+                        )
+                    except OSError:
+                        continue
+                    # The server cmdline is "<python> -u .../embedder/server.py";
+                    # the model id is not passed on the command line, so the
+                    # pgrep pattern above already scopes this to our backend.
+                    if "embedder/server.py" in cmdline:
+                        pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+
+        if pids:
+            graceful_kill_pids(pids, "embedder replica")
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            get_pid_file(f"embedder_replica_{i}").unlink(missing_ok=True)
+        if not pids:
+            print("[Cleanup] No active embedder process found for this model.")
+        return
+
+    if backend == "reranker":
+        pids = []
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            name = f"reranker_replica_{i}"
+            if pid := is_running(name):
+                pids.append(pid)
+
+        # Match by cmdline to catch stale PIDs
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", r"reranker/server\.py"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                for pid_text in result.stdout.splitlines():
+                    pid_text = pid_text.strip()
+                    if not pid_text:
+                        continue
+                    pid = int(pid_text)
+                    if pid == os.getpid() or pid in pids:
+                        continue
+                    try:
+                        cmdline = Path(f"/proc/{pid}/cmdline").read_text(
+                            errors="ignore"
+                        )
+                    except OSError:
+                        continue
+                    if "reranker/server.py" in cmdline:
+                        pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+
+        if pids:
+            graceful_kill_pids(pids, "reranker replica")
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            get_pid_file(f"reranker_replica_{i}").unlink(missing_ok=True)
+        if not pids:
+            print("[Cleanup] No active reranker process found for this model.")
+        return
+
+    if backend == "decision":
+        pids = []
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            if pid := is_running(f"decision_replica_{i}"):
+                pids.append(pid)
+        try:
+            result = subprocess.run(["pgrep", "-f", r"llm_adapter/decision/server\.py"], capture_output=True, text=True)
+            if result.returncode == 0:
+                for pid_text in result.stdout.split():
+                    pid = int(pid_text)
+                    if pid != os.getpid() and pid not in pids:
+                        pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+        if pids:
+            graceful_kill_pids(pids, "decision replica")
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            get_pid_file(f"decision_replica_{i}").unlink(missing_ok=True)
+        if not pids:
+            print("[Cleanup] No active decision process found for this model.")
+        return
+
+    if backend == "karpo":
+        pids = []
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            name = f"karpo_replica_{i}"
+            if pid := is_running(name):
+                pids.append(pid)
+
+        # Find all karpo processes (both torchrun and actual server)
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", r"karpo_decision\.serve\.server"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                for pid_text in result.stdout.splitlines():
+                    pid_text = pid_text.strip()
+                    if not pid_text:
+                        continue
+                    pid = int(pid_text)
+                    if pid == os.getpid() or pid in pids:
+                        continue
+                    pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+
+        # Also kill torchrun processes for karpo
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", r"torchrun.*karpo"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode == 0:
+                for pid_text in result.stdout.splitlines():
+                    pid_text = pid_text.strip()
+                    if not pid_text:
+                        continue
+                    pid = int(pid_text)
+                    if pid == os.getpid() or pid in pids:
+                        continue
+                    pids.append(pid)
+        except (FileNotFoundError, ValueError):
+            pass
+
+        if pids:
+            graceful_kill_pids(pids, "karpo replica")
+        for i in range(config.get("replicas", {}).get("count", 1)):
+            get_pid_file(f"karpo_replica_{i}").unlink(missing_ok=True)
+        if not pids:
+            print("[Cleanup] No active karpo process found for this model.")
+        return
+
     replica_pids = []
     lingering_pids = []
-    
+
     # Target only the vLLM process that matches our current model_id
     try:
         result = subprocess.run(
@@ -627,13 +936,12 @@ def start_vllm(config: dict) -> None:
         # BASE COMMAND (Official Nemotron-3 Super Config)
         cmd = [
             "taskset", "-c", core_range,
-            # vLLM 0.31 deprecates the module entry point; use its supported
-            # CLI so future upgrades do not rely on the compatibility shim.
+            # vLLM 0.33+ requires model as positional arg, not --model flag
             vllm_cli, "serve",
             # A configured local snapshot takes precedence over the Hub ID.
             # This avoids an unnecessary second download after `download` was
             # run with a model-specific local path.
-            "--model", config["model"].get("path") or config["model"]["id"],
+            config["model"].get("path") or config["model"]["id"],
             "--host", "127.0.0.1",
             "--port", str(port),
             "--tensor-parallel-size", str(config["hardware"]["tensor_parallel_size"]),
@@ -792,6 +1100,10 @@ def start_vllm(config: dict) -> None:
         if default_kwargs := config["inference"].get("default_chat_template_kwargs"):
             cmd.extend(["--default-chat-template-kwargs", json.dumps(default_kwargs)])
 
+        # NOTE: vLLM 0.33 does not support --default-max-tokens or --max-output-tokens flags
+        # Token limits must be set per-request via the API or in gateway layer
+        # Config values: default_max_tokens and max_output_tokens are for documentation only
+
         # Speculative decoding configuration (N-gram, EAGLE, Medusa, draft_model, etc.)
         # Check both top-level (legacy) and inference.speculative_decoding (new location)
         spec_config = config.get("speculative_decoding") or config.get("inference", {}).get("speculative_decoding")
@@ -825,6 +1137,11 @@ def start_vllm(config: dict) -> None:
 
         for alias in served_names:
             cmd.extend(["--served-model-name", alias])
+
+        # Model overlays may supply narrowly scoped vLLM flags that are not
+        # represented by the common configuration schema yet.
+        if extra_args := config.get("vllm", {}).get("extra_args"):
+            cmd.extend(str(arg) for arg in extra_args)
 
         # For the first replica, run the capability dry-run check to verify kernel resolution
         if i == 0:
@@ -936,11 +1253,284 @@ def start_sglang_omni(config: dict) -> None:
     print("\n[Start] SGLang-Omni and gateway started.")
 
 
+def start_llama_cpp(config: dict) -> None:
+    """Launch the shared llama.cpp server executable."""
+    if "model" not in config or not config.get("model", {}).get("id"):
+        raise ValueError("llama_cpp requires model.id in the selected config")
+
+    replicas = config["replicas"]
+    for index in range(replicas.get("count", 1)):
+        name = f"llama_cpp_replica_{index}"
+        port = replicas["base_port"] + index
+        env = os.environ.copy()
+
+        # Set GPU visibility if GPU layers are used
+        if "gpu_groups" in replicas:
+            env["CUDA_VISIBLE_DEVICES"] = replicas["gpu_groups"][index]
+
+        env.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
+
+        # Get GGUF-specific settings
+        gguf_config = config.get("gguf_adapter", {})
+
+        # Auto-discover GGUF file path if not explicitly set
+        model_path = config["model"].get("path")
+        if not model_path:
+            # For GGUF repos, try to find the downloaded file
+            model_id = config["model"]["id"]
+            filename = config["model"].get("filename")
+
+            if filename:
+                # Look for the file in HuggingFace cache
+                hf_home = Path(env.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+
+                # Convert model ID to cache path format
+                # e.g., "AtomicChat/Ripple-65B-Preview-GGUF" -> "models--AtomicChat--Ripple-65B-Preview-GGUF"
+                repo_id_safe = model_id.replace("/", "--")
+                cache_dir = hf_home / "hub" / f"models--{repo_id_safe}"
+
+                if cache_dir.exists():
+                    # Find the snapshot directory (usually only one)
+                    snapshots = list((cache_dir / "snapshots").iterdir()) if (cache_dir / "snapshots").exists() else []
+                    if snapshots:
+                        # Use the most recent snapshot
+                        snapshot_dir = max(snapshots, key=lambda p: p.stat().st_mtime)
+                        model_path = snapshot_dir / filename
+                        print(f"  Auto-discovered model at: {model_path}")
+
+                if not model_path or not Path(model_path).exists():
+                    print(f"\n✗ Error: GGUF file not found: {filename}")
+                    print(f"  Please download the model first:")
+                    print(f"    LLM_CONFIG={os.environ.get('LLM_CONFIG', 'config/config-ripple-65b-gguf.yaml')} uv run python scripts/setup/llm_manager.py download")
+                    sys.exit(1)
+            else:
+                model_path = model_id
+
+        # Use the shared executable instead of requiring a project-local checkout.
+        server = os.environ.get("LLAMA_SERVER", "llama-server")
+        if not shutil.which(server):
+            raise RuntimeError(f"llama-server not found: {server}. Set LLAMA_SERVER to its executable path.")
+        cmd = [
+            server,
+            "--model", str(model_path),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+        ]
+
+        # Add context size
+        if n_ctx := gguf_config.get("n_ctx"):
+            cmd.extend(["--ctx-size", str(n_ctx)])
+
+        # Add GPU layers
+        if (n_gpu_layers := gguf_config.get("n_gpu_layers")) is not None:
+            cmd.extend(["--n-gpu-layers", str(n_gpu_layers)])
+
+        # Add CPU threads
+        if n_threads := gguf_config.get("n_threads"):
+            cmd.extend(["--threads", str(n_threads)])
+
+        # Add RoPE scaling if configured
+        if rope_freq_base := gguf_config.get("rope_freq_base"):
+            cmd.extend(["--rope-freq-base", str(rope_freq_base)])
+        if rope_freq_scale := gguf_config.get("rope_freq_scale"):
+            cmd.extend(["--rope-freq-scale", str(rope_freq_scale)])
+
+        # Add model name
+        if served_name := config["model"].get("served_model_name"):
+            cmd.extend(["--alias", str(served_name)])
+
+        print(f"Launching llama.cpp replica {index} | Port {port}")
+        print(f"  Model: {model_path}")
+        print(f"  Context: {gguf_config.get('n_ctx', 'default')}")
+        print(f"  GPU Layers: {gguf_config.get('n_gpu_layers', 0)}")
+
+        with open(get_log_file(name), "w") as log:
+            process = subprocess.Popen(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
+        get_pid_file(name).write_text(str(process.pid))
+
+    if os.environ.get("LLM_MANAGER_SKIP_GATEWAY") == "1":
+        print("[Start] llama.cpp launched; gateway start deferred to fleet manager.")
+        return
+
+    start_gateway()
+    print("\n[Start] llama.cpp and gateway started.")
+
+
+def start_karpo(config: dict) -> None:
+    """Launch Karpo Decision server using karpo_decision.serve.server."""
+    if "model" not in config or not config.get("model", {}).get("id"):
+        raise ValueError("karpo requires model.id in the selected config")
+
+    replicas = config["replicas"]
+    for index in range(replicas.get("count", 1)):
+        name = f"karpo_replica_{index}"
+        port = replicas["base_port"] + index
+        env = os.environ.copy()
+
+        # Set GPU visibility
+        if "gpu_groups" in replicas:
+            env["CUDA_VISIBLE_DEVICES"] = replicas["gpu_groups"][index]
+
+        # Preserve HF_HOME from environment (don't override if already set)
+        if "HF_HOME" not in env:
+            env["HF_HOME"] = str(Path.home() / ".cache" / "huggingface")
+
+        env.setdefault("PYTHONWARNINGS", "ignore:resource_tracker:UserWarning")
+
+        # Add venv to PATH
+        venv_bin = str(BASE_DIR / ".venv" / "bin")
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+
+        # Get Karpo-specific settings
+        karpo_config = config.get("karpo_adapter", {})
+        serving_config = config.get("serving", {}).get("karpo_settings", {})
+
+        # Get checkpoint path
+        checkpoint_path = config["model"].get("path") or karpo_config.get("checkpoint_path")
+
+        if not checkpoint_path:
+            # Try to auto-discover from model ID
+            model_id = config["model"]["id"]
+
+            # Respect HF_HOME from environment (same as hf_downloader.py)
+            # Priority: env var > config > default
+            hf_home_str = os.environ.get("HF_HOME") or env.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+            hf_home = Path(hf_home_str)
+
+            repo_id_safe = model_id.replace("/", "--")
+            cache_dir = hf_home / "hub" / f"models--{repo_id_safe}"
+            snapshots_dir = cache_dir / "snapshots"
+
+            print(f"\n[Karpo] Auto-discovering checkpoint...")
+            print(f"  HF_HOME: {hf_home}")
+            print(f"  Model ID: {model_id}")
+            print(f"  Cache dir: {cache_dir}")
+            print(f"  Cache dir exists: {cache_dir.exists()}")
+
+            if cache_dir.exists():
+                print(f"  Snapshots dir: {snapshots_dir}")
+                print(f"  Snapshots dir exists: {snapshots_dir.exists()}")
+
+                if snapshots_dir.exists():
+                    snapshots = list(snapshots_dir.iterdir())
+                    print(f"  Found {len(snapshots)} snapshot(s)")
+
+                    if snapshots:
+                        checkpoint_path = max(snapshots, key=lambda p: p.stat().st_mtime)
+                        print(f"  ✓ Using checkpoint: {checkpoint_path}")
+
+        if not checkpoint_path:
+            print(f"\n✗ Error: Karpo checkpoint not found")
+            print(f"  HF_HOME: {os.environ.get('HF_HOME', 'not set')}")
+            print(f"  Please download the model first:")
+            print(f"    LLM_CONFIG={os.environ.get('LLM_CONFIG', 'config/config-karpo-31b-ultra.yaml')} python scripts/setup/llm_manager.py download")
+            sys.exit(1)
+
+        if not Path(checkpoint_path).exists():
+            print(f"\n✗ Error: Checkpoint path does not exist: {checkpoint_path}")
+            sys.exit(1)
+
+        # Get performance optimization settings
+        optimization = config.get("serving", {}).get("optimization", {})
+        enable_fp8 = optimization.get("enable_fp8", karpo_config.get("enable_fp8", False))
+        enable_graphs = optimization.get("enable_graphs", karpo_config.get("enable_graphs", False))
+        enable_triton_attention = optimization.get("enable_triton_attention", karpo_config.get("enable_triton_attention", False))
+        max_length = optimization.get("max_length", config.get("inference", {}).get("max_model_len", 32768))
+
+        # Build torchrun command
+        num_gpus = len(str(env['CUDA_VISIBLE_DEVICES']).split(','))
+        cmd = [
+            "torchrun",
+            "--standalone",
+            "--nproc_per_node", str(num_gpus),
+            "-m", "karpo_decision.serve.server",
+            "--checkpoint", str(checkpoint_path),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--max-length", str(max_length),
+        ]
+
+        # Add performance optimizations
+        perf_flags = []
+        if enable_fp8:
+            cmd.append("--fp8")
+            perf_flags.append("FP8")
+        if enable_graphs:
+            cmd.append("--graphs")
+            perf_flags.append("CUDA-graphs")
+        if enable_triton_attention:
+            cmd.append("--triton-attention")
+            perf_flags.append("Triton-attention")
+
+        perf_mode = "+".join(perf_flags) if perf_flags else "standard"
+
+        print(f"Launching Karpo Decision replica {index} | Port {port}")
+        print(f"  Checkpoint: {checkpoint_path}")
+        print(f"  GPUs: {env['CUDA_VISIBLE_DEVICES']} ({num_gpus} GPU{'s' if num_gpus > 1 else ''})")
+        print(f"  Performance: {perf_mode}")
+        print(f"  Max length: {max_length:,} tokens")
+
+        with open(get_log_file(name), "w") as log:
+            process = subprocess.Popen(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
+        get_pid_file(name).write_text(str(process.pid))
+
+    if os.environ.get("LLM_MANAGER_SKIP_GATEWAY") == "1":
+        print("[Start] Karpo Decision launched; gateway start deferred to fleet manager.")
+        return
+
+    start_gateway()
+    print("\n[Start] Karpo Decision and gateway started.")
+
+
+def start_decision(config: dict) -> None:
+    """Launch one System One decision replica per GPU (data parallel)."""
+    if "model" not in config or not config.get("model", {}).get("id"):
+        raise ValueError("decision requires model.id in the selected config")
+
+    server_path = BASE_DIR / "src" / "llm_adapter" / "decision" / "server.py"
+    if not server_path.exists():
+        raise FileNotFoundError(f"Decision server not found at {server_path}")
+
+    replicas = config["replicas"]
+    for index in range(replicas.get("count", 1)):
+        name = f"decision_replica_{index}"
+        port = replicas["base_port"] + index
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = replicas["gpu_groups"][index]
+        env.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
+        env["DECISION_PORT"] = str(port)
+        env.setdefault("HF_HUB_OFFLINE", "1")  # model is cached by `download`; never hit the Hub at serve time
+        env["PATH"] = f"{BASE_DIR / '.venv' / 'bin'}:{env.get('PATH', '')}"
+        env.setdefault("PYTHONWARNINGS", "ignore:resource_tracker:UserWarning")
+
+        cmd = [str(BASE_DIR / ".venv" / "bin" / "python"), "-u", str(server_path)]
+        cores = replicas.get("core_ranges", [])
+        if index < len(cores) and shutil.which("taskset"):
+            cmd = ["taskset", "-c", str(cores[index])] + cmd
+
+        print(f"Launching decision replica {index} | GPU {env['CUDA_VISIBLE_DEVICES']} | Port {port}")
+        with open(get_log_file(name), "w") as log:
+            process = subprocess.Popen(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
+        get_pid_file(name).write_text(str(process.pid))
+
+    if os.environ.get("LLM_MANAGER_SKIP_GATEWAY") == "1":
+        print("[Start] Decision replicas launched; gateway start deferred to fleet manager.")
+        return
+
+    start_gateway()
+    print("\n[Start] Decision replicas and gateway started.")
+
+
 # Runtime extension point: add a handler here when introducing another
 # inference engine. Selection remains entirely config-driven.
 INFERENCE_BACKEND_STARTERS = {
     "vllm": start_vllm,
     "sglang_omni": start_sglang_omni,
+    "llama_cpp": start_llama_cpp,
+    "embedder": start_embedder,
+    "reranker": start_reranker,
+    "karpo": start_karpo,
+    "decision": start_decision,
 }
 
 
@@ -985,7 +1575,20 @@ def stop():
 def status():
     config = get_config()
     backend = get_inference_backend(config)
-    process_prefix = "sglang_omni_replica" if backend == "sglang_omni" else "vllm_replica"
+    if backend == "sglang_omni":
+        process_prefix = "sglang_omni_replica"
+    elif backend == "llama_cpp":
+        process_prefix = "llama_cpp_replica"
+    elif backend == "embedder":
+        process_prefix = "embedder_replica"
+    elif backend == "reranker":
+        process_prefix = "reranker_replica"
+    elif backend == "karpo":
+        process_prefix = "karpo_replica"
+    elif backend == "decision":
+        process_prefix = "decision_replica"
+    else:
+        process_prefix = "vllm_replica"
     print("--- Nemo-Orchestrator Cluster Status ---")
     for i in range(config["replicas"]["count"]):
         name = f"{process_prefix}_{i}"

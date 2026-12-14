@@ -36,6 +36,7 @@ A professional-grade LLM inference system supporting multiple models (Qwen, Nemo
 ### 💪 Advanced Capabilities
 - **1M Token Context** - YaRN 8× RoPE scaling (Qwen models)
 - **Multi-Model** - Qwen 27B/35B, Nemotron 120B support
+- **GGUF Support** - Run quantized models via llama.cpp (CPU/GPU)
 - **Intelligent Batching** - Pulse scheduler (5-30ms windows)
 - **GPU Optimized** - 4x RTX 6000 Ada, tensor parallelism
 - **Model Aliases** - Flexible routing (e.g., `claude-haiku` → `qwen-27b`)
@@ -93,7 +94,7 @@ cd llm_adapter
 uv sync --extra tools
 ```
 
-**📖 Full installation guide:** [INSTALL.md](INSTALL.md)
+**📖 Full installation guide:** [Installation guide](docs/INSTALL.md)
 
 ### Fish Audio Drama 3
 
@@ -122,11 +123,14 @@ pip install -e .
 # With tool calling
 pip install -e ".[tools]"
 
+# With GGUF model support
+pip install -e ".[gguf]"
+
 # With dev dependencies
 pip install -e ".[dev]"
 
-# Everything
-make install-all
+# Everything (all extras)
+pip install -e ".[tools,gguf,dev]"
 ```
 
 ---
@@ -204,7 +208,6 @@ response = requests.post(
 ```
 llm_adapter/
 ├── README.md                    # This file
-├── INSTALL.md                   # Comprehensive installation guide
 ├── PRODUCTION_READY_SUMMARY.md  # Achievement summary
 ├── Makefile                     # Common commands
 ├── quick-start.sh              # Automated setup
@@ -297,6 +300,7 @@ Located in `config/`:
 | `config-qwen36-35b.yaml` | Qwen 3.6 35B | 1M tokens | **Quality** (1 concurrent) |
 | `config-nemotron.yaml` | Nemotron 120B | 32K tokens | Maximum capability |
 | `config-qwen.yaml` | Qwen 122B | 512K tokens | Extended context |
+| `config-gguf-example.yaml` | GGUF models | Configurable | **CPU/Low-VRAM** setups |
 
 ### Switching Models
 
@@ -461,10 +465,12 @@ make clean               # Clean artifacts
 
 | Document | Description |
 |----------|-------------|
-| [INSTALL.md](INSTALL.md) | **Comprehensive installation guide** (500+ lines) |
+| [Installation guide](docs/INSTALL.md) | **Comprehensive installation guide** (500+ lines) |
+| [Karpo documentation](docs/karpo/) | Integration, API, testing, and benchmark guides |
 | [PRODUCTION_READY_SUMMARY.md](PRODUCTION_READY_SUMMARY.md) | Achievement summary and test results |
 | [docs/guides/setup.md](docs/guides/setup.md) | Quick setup guide |
 | [docs/guides/qwen-deployment.md](docs/guides/qwen-deployment.md) | Qwen model deployment |
+| [docs/guides/gguf-setup.md](docs/guides/gguf-setup.md) | **GGUF model setup (llama.cpp)** |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture |
 | [examples/README.md](examples/README.md) | Usage examples |
 

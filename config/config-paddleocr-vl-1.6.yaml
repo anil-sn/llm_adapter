@@ -1,0 +1,46 @@
+# PaddleOCR-VL-1.6 quality profile: four data-parallel RTX 6000 Ada replicas.
+# This config serves the VLM recognition component.  Book-to-CPT must use
+# OCR_EXTRACTION_MODE=layout and PADDLEOCR_PIPELINE_VERSION=v1.6 so that
+# PP-DocLayoutV3 supplies reading order and region classification.
+inference_backend: "vllm"
+
+model:
+  id: "PaddlePaddle/PaddleOCR-VL-1.6"
+  # Use a filesystem-safe vLLM alias; Book-to-CPT sends this exact name.
+  served_model_name: "PaddleOCR-VL-1.6-0.9B"
+  tokenizer_mode: "auto"
+  trust_remote_code: true
+
+replicas:
+  count: 4
+  base_port: 8002
+  gpu_groups: ["0", "1", "2", "3"]
+  core_ranges: ["0-27", "28-55", "56-83", "84-111"]
+
+hardware:
+  dtype: "bfloat16"
+  tensor_parallel_size: 1
+  # v1.6 needs more initialization/KV headroom than the older 0.9B v1 model.
+  gpu_memory_utilization: 0.40
+  attention_backend: "FLASHINFER"
+
+inference:
+  max_model_len: 16384
+  kv_cache_dtype: "bf16"
+  enable_prefix_caching: false
+  max_num_batched_tokens: 16384
+  max_num_seqs: 128
+  limit_mm_per_prompt:
+    image: 1
+  override_generation_config:
+    temperature: 0.0
+  enable_auto_tool_choice: false
+
+vllm:
+  extra_args:
+    - "--trust-request-mm-kwargs"
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+    # This model is not in the local cache yet; permit its one-time download.
+    HF_HUB_OFFLINE: "0"
+    TRANSFORMERS_OFFLINE: "0"

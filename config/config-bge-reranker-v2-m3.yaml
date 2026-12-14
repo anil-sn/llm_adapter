@@ -1,0 +1,83 @@
+# BGE-Reranker-v2-M3 - Production Semantic Reranker
+# Base: bge-m3 (~560M params, ~2GB FP16), multilingual, Apache 2.0
+#
+# PRODUCTION DESIGN GOALS:
+#   - Scale: Handle 1000s of rerank ops/sec with batching
+#   - Accuracy: Full precision (FP16), no quantization, normalized scores
+#   - Reliability: Proper error handling, health checks, graceful degradation
+#
+# DEPLOYMENT:
+#   LLM_CONFIG=config/config-bge-reranker-v2-m3.yaml uv run python scripts/setup/llm_manager.py start
+#
+# ENDPOINT: POST http://localhost:8888/v1/rerank
+#   Request:  {"query": "...", "documents": ["...", ...], "top_n": 10}
+#   Response: {"data": [{"index": 0, "relevance_score": 0.98, "text": "..."}], ...}
+#
+# GPU 1 Memory Budget (shared with embedding replica):
+#   - BGE-Reranker: ~2GB (FP16) + ~1GB activation/batch = 3GB total
+#   - Embedding: ~16GB (separate process)
+#   - Available: 48GB - 19GB = 29GB headroom
+
+inference_backend: "reranker"
+
+model:
+  id: "BAAI/bge-reranker-v2-m3"
+  served_model_name: "bge-reranker-v2-m3"
+  trust_remote_code: false
+  tokenizer_mode: "auto"
+
+replicas:
+  count: 1
+  base_port: 8100
+  gpu_groups: ["1"]
+  core_ranges: ["28-55"]
+
+hardware:
+  # FP16 for accuracy (not bfloat16 - rerankers need precision for scores)
+  dtype: "float16"
+  tensor_parallel_size: 1
+  # Conservative utilization - shared GPU with embedding replica
+  gpu_memory_utilization: 0.30
+  disable_custom_all_reduce: false
+
+inference:
+  # BGE-Reranker max: 512 tokens (query + passage combined)
+  max_model_len: 512
+  # High concurrency for production scale
+  max_num_seqs: 64
+  # Prefix caching OFF - rerank pairs are unique per request
+  enable_prefix_caching: false
+  # Batch tokens: 64 seqs * 512 tokens = 32K
+  max_num_batched_tokens: 32768
+
+# Production Reranker Configuration
+reranker:
+  # Scale: Allow large candidate sets (e.g. top-1000 from vector search)
+  max_documents: 1000
+
+  # Accuracy: Return top-10 by default (configurable per request)
+  default_top_n: 10
+
+  # Accuracy: Always normalize scores to [0,1] via sigmoid for calibration
+  # Raw logits from transformers are unbounded; sigmoid maps to probability
+  normalize_scores: true
+
+  # Truncation limits (BGE-v2-m3 trained on 512 total)
+  # Query: 256 tokens max (typical queries are 10-50 tokens)
+  # Passage: 512 - query_len tokens (remainder goes to document)
+  max_query_length: 256
+  max_passage_length: 512
+
+  # Batch size for internal processing (pairs processed in parallel)
+  # 32 pairs/batch = good GPU utilization without OOM
+  # For 100 docs: 100 pairs / 32 = 4 batches (sequential)
+  batch_size: 32
+
+  # Scale: Concurrent request handling (FastAPI + async)
+  max_concurrent_requests: 8
+
+  # Accuracy: No score thresholding (return all top_n, let caller decide)
+  min_score_threshold: null
+
+cluster:
+  gateway_port: 8888

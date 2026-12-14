@@ -333,7 +333,7 @@ class ClaudeAdapter(OpenAIAdapter):
             else:
                 logger.info(f"Tool choice: {openai_tool_choice}")
 
-        return {
+        refined = {
             "model": body.get("model"),
             "messages": openai_messages,
             "stream": body.get("stream", False),
@@ -343,6 +343,11 @@ class ClaudeAdapter(OpenAIAdapter):
             "tool_choice": openai_tool_choice,
             "extra_body": extra_body if extra_body else None
         }
+        # vLLM only emits a final usage chunk in streams when asked; without it
+        # Claude Code never sees real input token counts and mis-tracks context.
+        if refined["stream"]:
+            refined["stream_options"] = {"include_usage": True}
+        return refined
 
     def _convert_tool_choice(self, tool_choice: Any, openai_tools: list) -> Union[str, Dict, None]:
         """
@@ -625,6 +630,12 @@ class ClaudeAdapter(OpenAIAdapter):
 
                 try:
                     chunk = json.loads(line[6:])
+                    # Final usage chunk (stream_options.include_usage) has empty
+                    # choices; capture it before touching choices[0].
+                    if chunk.get("usage"):
+                        final_usage = chunk["usage"]
+                    if not chunk.get("choices"):
+                        continue
                     delta = chunk["choices"][0].get("delta", {})
                     choice = chunk["choices"][0]
 
@@ -829,10 +840,14 @@ class ClaudeAdapter(OpenAIAdapter):
         # STATE 6: Final message_delta and message_stop
         
         output_tokens = final_usage.get("completion_tokens") or 1
+        delta_usage = {"output_tokens": output_tokens}
+        real_input = final_usage.get("prompt_tokens") or final_usage.get("input_tokens")
+        if real_input:
+            delta_usage["input_tokens"] = real_input
         yield sse("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason_final, "stop_sequence": None},
-            "usage": {"output_tokens": output_tokens}
+            "usage": delta_usage
         })
 
         yield sse("message_stop", {"type": "message_stop"})

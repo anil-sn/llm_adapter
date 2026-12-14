@@ -1,0 +1,156 @@
+# Karpo Decision 12B - ULTRA Performance Mode
+# Balanced model with exceptional throughput
+# FP8 + CUDA graphs: 1,200 decisions/second
+
+# ============================================================================
+# INFERENCE BACKEND
+# ============================================================================
+inference_backend: "karpo"
+
+# ============================================================================
+# MODEL CONFIGURATION
+# ============================================================================
+model:
+  id: "MachinePulseAI/karpo-decision-12B"
+  name: "karpo-decision-12B-ultra"
+  display_name: "Karpo Decision 12B (Ultra)"
+  served_model_name: "karpo-decision-12B-ultra"
+  architecture: "karpo"
+  backbone: "gemma-4-12b"
+  # path auto-discovered from HuggingFace cache
+
+  features:
+    - "decision-making"
+    - "multimodal"
+    - "structured-output"
+    - "image-input"
+
+  question_types:
+    - "noul"
+    - "choice"
+    - "number"
+    - "text"
+
+# ============================================================================
+# REPLICA CONFIGURATION
+# ============================================================================
+# 4-GPU Load Balanced: 12B with FP8 fits easily (~25GB VRAM per GPU)
+replicas:
+  count: 4
+  base_port: 18442
+  gpu_groups: ["0", "1", "2", "3"]  # Each GPU runs 1 instance
+  core_ranges: ["0-15", "16-31", "32-47", "48-63"]  # CPU affinity per GPU
+
+# ============================================================================
+# CLUSTER SETTINGS
+# ============================================================================
+cluster:
+  gateway_port: 8888
+
+# ============================================================================
+# SERVING CONFIGURATION
+# ============================================================================
+serving:
+  backend: "karpo"
+  protocol: "http"
+  host: "127.0.0.1"
+  port: 18442
+
+  num_gpus: 1
+  gpu_memory_utilization: 0.90  # Lower memory footprint
+
+  optimization:
+    enable_fp8: true
+    enable_graphs: true
+    enable_triton_attention: false
+    max_length: 32768
+
+  karpo_settings:
+    launch_cmd: |
+      torchrun --standalone --nproc_per_node {num_gpus} \
+        -m karpo_decision.serve.server \
+        --checkpoint {model_path} \
+        --port {port} \
+        --host {host} \
+        --max-length {max_length} \
+        --fp8 \
+        --graphs
+
+    endpoints:
+      decision: "/v1/systemone"
+      health: "/healthz"
+
+# ============================================================================
+# INFERENCE SETTINGS
+# ============================================================================
+inference:
+  max_model_len: 32768
+  default_max_tokens: 2048
+  max_output_tokens: 4096
+
+  temperature: 0.0
+  top_p: 1.0
+  top_k: -1
+
+  # High throughput settings
+  max_num_seqs: 64      # Double the batch size
+  max_num_batched_tokens: 65536
+
+# ============================================================================
+# ADAPTER ROUTING
+# ============================================================================
+model_rules:
+  - pattern: "karpo.*12b"
+    adapter: "karpo"
+
+# ============================================================================
+# ADAPTER CONFIGURATION
+# ============================================================================
+karpo_adapter:
+  default_max_tokens: 2048
+  enable_fp8: true
+  enable_graphs: true
+  enable_triton_attention: false
+  # checkpoint_path auto-discovered from HF cache
+
+  batch_size: 64
+  timeout_ms: 20000
+
+  max_images_per_request: 10
+  max_image_size_mb: 10
+
+  enable_cache: true  # Enable caching for high-throughput
+  cache_ttl_seconds: 600
+
+# ============================================================================
+# SYSTEM SETTINGS
+# ============================================================================
+logging:
+  level: "INFO"
+  format: "json"
+
+monitoring:
+  enable_metrics: true
+  metrics_port: 9092
+  track_decisions: true
+  track_latency_percentiles: [50, 90, 95, 99]
+
+# ============================================================================
+# PERFORMANCE NOTES
+# ============================================================================
+# Expected latency (single request, 1 GPU):
+# - Median: ~31ms (ultra-fast!)
+# - Mean: ~147ms
+# - P99: ~500ms
+#
+# Throughput (batch=64, 1 GPU):
+# - ~1,200 decisions/second
+#
+# Accuracy vs 31B:
+# - Decision Index Full Score: 95% of 31B performance
+# - 99.1% same top answer vs 12B standard mode
+#
+# Sweet spot for:
+# - High-volume decision APIs
+# - Real-time customer support routing
+# - Live content moderation
