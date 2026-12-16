@@ -47,8 +47,8 @@ inference:
   enable_prefix_caching: true
   enable_chunked_prefill: true
   max_num_batched_tokens: 16384
-  # Long contexts need stricter KV-cache admission than the 262K service.
-  max_num_seqs: 4
+  # Observed KV usage ~7% at 4 seqs with 20 queued; 8 cuts queue time for two users.
+  max_num_seqs: 8
 
   enable_expert_parallel: true
   moe_backend: "auto"

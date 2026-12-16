@@ -4,18 +4,18 @@
 # API Keys (key -> username mapping)
 api_keys:
   # Admin Key
-  "EDGE-AI-ADMIN": "admin"
+  "sk-admin": "admin"
 
   # Team API Keys - Edge AI GPU Access
-  "EDGE-AI-HERMES-ANIL": "anil-hermes"
-  "EDGE-AI-CLAUDE-ANIL": "anil"
-  "EDGE-AI-CLAUDE-ANUJ": "anuj"
-  "EDGE-AI-CLAUDE-THEO": "theo"
-  "EDGE-AI-CLAUDE-MOULI": "mouli"
-  "EDGE-AI-CLAUDE-SHASH": "shash"
-  "EDGE-AI-CLAUDE-MANOJ": "manoj"
-  "EDGE-AI-CLAUDE-NAGA": "naga"
-  "EDGE-AI-CLAUDE-RAMAN": "raman"
+  "sk-anil": "anil"
+  "sk-anuj": "anuj"
+  "sk-theo": "theo"
+  "sk-mouli": "mouli"
+  "sk-shash": "shash"
+  "sk-manoj": "manoj"
+  "sk-naga": "naga"
+  "sk-raman": "raman"
+  "sk-rezin": "rezin"
 
   # Localhost development (optional - localhost bypass enabled by default)
   "localhost": "localhost"
@@ -31,5 +31,5 @@ blocked_usernames:
   # Note: "admin" is allowed as a valid API key username
 
 # Key format validation
-require_prefix: "EDGE-AI-"  # All keys must start with "EDGE-AI-"
-min_key_length: 10  # Minimum key length (reduced for static keys)
+require_prefix: "sk-"  # All keys must start with "sk-"
+min_key_length: 7  # Minimum key length (reduced for static keys)
